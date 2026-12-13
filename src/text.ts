@@ -1,0 +1,263 @@
+export interface Span {
+  text: string
+  bold?: boolean
+  italic?: boolean
+  color?: string
+  emoji?: string
+}
+
+export interface Piece {
+  text: string
+  font: string
+  color?: string
+  emoji?: string
+  width: number
+  space: boolean
+}
+
+export type Measure = (text: string, font: string) => number
+
+export interface LayoutOptions {
+  size: number
+  family: string
+  weight?: string
+  maxWidth: number
+  maxLines?: number
+  maxHeight?: number
+  minSize?: number
+  lineHeight?: number
+  ellipsis?: string
+  measure: Measure
+}
+
+export interface Layout {
+  lines: Piece[][]
+  widths: number[]
+  size: number
+  lineHeight: number
+  truncated: boolean
+  broken: boolean
+}
+
+const EMOJI =
+  /(?:\p{RI}\p{RI}|\p{Extended_Pictographic}(?:️|\p{EMod})?(?:‍\p{Extended_Pictographic}(?:️|\p{EMod})?)*|[#*0-9]️⃣)/uy
+
+export const emojiCode = (emoji: string): string =>
+  [...emoji]
+    .map((c) => c.codePointAt(0)?.toString(16))
+    .filter((c) => c !== "fe0f" || emoji.includes("‍"))
+    .join("-")
+
+export const parseRich = (
+  input: string,
+  isColor: (s: string) => boolean,
+  emojiURL?: string | false,
+  cdn = "https://cdn.discordapp.com",
+): Span[] => {
+  const spans: Span[] = []
+  const colors: string[] = []
+  let bold = false
+  let italic = false
+  let text = ""
+  const flush = () => {
+    if (text) spans.push({ text, bold, italic, color: colors.at(-1) })
+    text = ""
+  }
+  for (let i = 0; i < input.length; ) {
+    const rest = input.slice(i)
+    if (rest[0] === "\\" && rest.length > 1) {
+      text += rest[1]
+      i += 2
+      continue
+    }
+    if (rest.startsWith("**")) {
+      flush()
+      bold = !bold
+      i += 2
+      continue
+    }
+    if (rest[0] === "*") {
+      flush()
+      italic = !italic
+      i++
+      continue
+    }
+    const custom = /^<(a?):\w+:(\d{15,21})>/.exec(rest)
+    if (custom) {
+      flush()
+      spans.push({ text: "", emoji: `${cdn}/emojis/${custom[2]}.${custom[1] ? "gif" : "png"}` })
+      i += custom[0].length
+      continue
+    }
+    if (rest.startsWith("</>")) {
+      flush()
+      colors.pop()
+      i += 3
+      continue
+    }
+    const tag = /^<([^<>\s][^<>]*)>/.exec(rest)
+    if (tag?.[1] && isColor(tag[1])) {
+      flush()
+      colors.push(tag[1])
+      i += tag[0].length
+      continue
+    }
+    EMOJI.lastIndex = i
+    const emoji = emojiURL ? EMOJI.exec(input) : null
+    if (emoji && emojiURL && !/^[0-9#*]$/.test(emoji[0])) {
+      flush()
+      spans.push({ text: emoji[0], emoji: emojiURL.replace("{code}", emojiCode(emoji[0])) })
+      i += emoji[0].length
+      continue
+    }
+    const ch = String.fromCodePoint(input.codePointAt(i) ?? 0)
+    text += ch
+    i += ch.length
+  }
+  flush()
+  return spans
+}
+
+export const fontString = (size: number, family: string, bold?: boolean, italic?: boolean, weight = "") =>
+  `${italic ? "italic " : ""}${bold ? "bold " : weight ? `${weight} ` : ""}${size}px ${family}`
+
+const pieces = (spans: Span[], o: LayoutOptions, size: number): (Piece | "\n")[] => {
+  const out: (Piece | "\n")[] = []
+  for (const s of spans) {
+    const font = fontString(size, o.family, s.bold, s.italic, o.weight)
+    if (s.emoji) {
+      out.push({ text: s.text, font, emoji: s.emoji, width: size * 1.1, space: false })
+      continue
+    }
+    for (const part of s.text.split(/(\n|[^\S\n]+)/)) {
+      if (!part) continue
+      if (part === "\n") out.push("\n")
+      else {
+        const space = !part.trim()
+        out.push({ text: part, font, color: s.color, width: o.measure(part, font), space })
+      }
+    }
+  }
+  return out
+}
+
+const widthOf = (line: Piece[]) => {
+  let end = line.length
+  while (end > 0 && line[end - 1]?.space) end--
+  let w = 0
+  for (let i = 0; i < end; i++) w += (line[i] as Piece).width
+  return w
+}
+
+const breakChars = (p: Piece, room: number, max: number, measure: Measure): Piece[] => {
+  const out: Piece[] = []
+  let chunk = ""
+  let limit = room
+  for (const ch of p.text) {
+    if (chunk && measure(chunk + ch, p.font) > limit) {
+      out.push({ ...p, text: chunk, width: measure(chunk, p.font) })
+      chunk = ""
+      limit = max
+    }
+    chunk += ch
+  }
+  if (chunk) out.push({ ...p, text: chunk, width: measure(chunk, p.font) })
+  return out
+}
+
+const wrap = (items: (Piece | "\n")[], max: number, measure: Measure): Piece[][] => {
+  const lines: Piece[][] = [[]]
+  let width = 0
+  const newline = () => {
+    lines.push([])
+    width = 0
+  }
+  for (const item of items) {
+    if (item === "\n") {
+      newline()
+      continue
+    }
+    const line = lines.at(-1) as Piece[]
+    if (item.space) {
+      if (line.length) {
+        line.push(item)
+        width += item.width
+      }
+      continue
+    }
+    if (width + item.width <= max || (!line.length && item.width <= max)) {
+      line.push(item)
+      width += item.width
+      continue
+    }
+    if (item.width > max && !item.emoji) {
+      const room = line.length ? max - width : max
+      const parts = breakChars(item, room > 0 ? room : max, max, measure)
+      parts.forEach((part, i) => {
+        if (i > 0 || room <= 0) newline()
+        ;(lines.at(-1) as Piece[]).push(part)
+        width = part.width
+      })
+      continue
+    }
+    newline()
+    ;(lines.at(-1) as Piece[]).push(item)
+    width = item.width
+  }
+  return lines
+}
+
+const ellipsize = (line: Piece[], max: number, ellipsis: string, measure: Measure): Piece[] => {
+  const last = line.findLast((p) => !p.space) ?? line[0]
+  const font = last?.font ?? ""
+  const dots: Piece = { text: ellipsis, font, color: last?.color, width: measure(ellipsis, font), space: false }
+  const out = line.slice()
+  while (out.length && (out.at(-1)?.space || widthOf(out) + dots.width > max)) {
+    const p = out.pop() as Piece
+    if (p.space || p.emoji) continue
+    const room = max - dots.width - out.reduce((a, q) => a + q.width, 0)
+    let text = p.text
+    while (text && measure(text, p.font) > room) text = [...text].slice(0, -1).join("")
+    if (text) {
+      out.push({ ...p, text, width: measure(text, p.font) })
+      break
+    }
+  }
+  return [...out, dots]
+}
+
+const attempt = (spans: Span[], o: LayoutOptions, size: number): Layout => {
+  const lh = size * (o.lineHeight ?? 1.2)
+  const byHeight = o.maxHeight ? Math.max(1, Math.floor((o.maxHeight + 0.001) / lh)) : Number.POSITIVE_INFINITY
+  const limit = Math.min(o.maxLines ?? Number.POSITIVE_INFINITY, byHeight)
+  const items = pieces(spans, o, size)
+  const broken = items.some((p) => p !== "\n" && !p.space && !p.emoji && p.width > o.maxWidth)
+  let lines = wrap(items, o.maxWidth, o.measure)
+  const truncated = lines.length > limit
+  if (truncated) {
+    lines = lines.slice(0, limit)
+    lines[limit - 1] = ellipsize(lines[limit - 1] as Piece[], o.maxWidth, o.ellipsis ?? "…", o.measure)
+  }
+  return { lines, widths: lines.map(widthOf), size, lineHeight: lh, truncated, broken }
+}
+
+export const layout = (spans: Span[], o: LayoutOptions): Layout => {
+  const max = o.size
+  const min = o.minSize
+  if (!min || min >= max) return attempt(spans, o, max)
+  const first = attempt(spans, o, max)
+  if (!first.truncated && !first.broken) return first
+  let lo = Math.ceil(min)
+  let hi = Math.floor(max) - 1
+  let best: Layout | undefined
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const l = attempt(spans, o, mid)
+    if (l.truncated || l.broken) hi = mid - 1
+    else {
+      best = l
+      lo = mid + 1
+    }
+  }
+  return best ?? attempt(spans, o, min)
+}

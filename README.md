@@ -1,0 +1,230 @@
+# @bydefeat/canvas
+
+The official image extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
+
+- One-call cards: `$rankCard`, `$welcomeCard`, `$profileCard`, plus `$progressBar`, `$avatarCircle` and `$textBox`.
+- A current canvas: after `$createCanvas` every drawing call targets it, so you never repeat the canvas name.
+- `$textBox` wraps, aligns, limits lines with an ellipsis, shrinks text to fit, and renders `**bold**`, `*italic*`, `<#hex>colour</>`, Discord custom emoji and coloured Unicode emoji.
+- Images from URLs, data URIs, SVG text, other canvases, GIF frames, local assets or a Discord user ID (draws their avatar). Fetched once, cached (LRU by bytes with TTL), with timeouts, size limits and decompression-bomb checks.
+- CSS colours everywhere (names, hex, `rgb()`, `hsl()`, Discord colour ints) and CSS gradients sized to the shape you draw.
+- PNG, JPEG, WebP, AVIF and animated GIF output, picked from the file name. Attaching is `$attachCanvas[card.webp]`.
+- Synchronous unless an image has to be fetched: a cached rank card renders in about 0.4 ms.
+- Built on [`@napi-rs/canvas`](https://github.com/Brooooooklyn/canvas) (prebuilt Skia, no compile step). Works on Bun, Node 22.13+ and Deno 2.
+
+## Install
+
+```sh
+bun add @bydefeat/canvas
+```
+
+## Quick start
+
+```ts
+import { DefeatClient } from "@bydefeat/defeatscript"
+import { defeatCanvas } from "@bydefeat/canvas"
+
+const client = new DefeatClient({
+  token: process.env.TOKEN!,
+  prefixes: ["!"],
+  extensions: [defeatCanvas({ assets: "./assets" })],
+  commands: [
+    {
+      name: "rank",
+      code: "$rankCard[level=$getUserVar[level];xp=$getUserVar[xp];needed=500;rank=3]$attachCanvas[rank.png]",
+    },
+    {
+      type: "guildMemberAdd",
+      code: "$welcomeCard[user=$authorID;subtitle=You are member **#$guildMemberCount**]$attachCanvas[welcome.webp]",
+    },
+  ],
+})
+await client.login()
+```
+
+The cards default to the user of the current message or event: their avatar and display name are looked up for you.
+
+Drawing by hand:
+
+```
+$createCanvas[card;800;300;linear-gradient(135deg, #5865f2, #eb459e)]
+$avatarCircle[$authorID;40;50;200;6;white]
+$textBox[**$username** <#ffd166>Lv. 12</>;270;60;490;size=48;fit=true;maxLines=1;color=white]
+$progressBar[270;200;490;36;72;100;#ffd166;#00000055]
+$attachCanvas[card.png]
+```
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `maxSize` | `4096` | Largest canvas width/height. |
+| `maxFrames` | `300` | Most frames in an encoded or decoded GIF. Frames are also capped so they fit in `cacheBytes`. |
+| `maxImageBytes` | 10 MB | Largest download, data URI or file read. |
+| `maxImagePixels` | 4096×4096 | Larger images are rejected from their header before decoding. |
+| `fetchTimeout` | `10000` | Milliseconds per download. |
+| `cacheBytes` | 256 MB | Decoded image cache size (RGBA bytes). |
+| `cacheTTL` | 10 min | How long a cached image is reused. |
+| `keep` | `32` | Canvases kept across runs with `$keepCanvas` (oldest dropped first). |
+| `assets` | none | Folder that local image/font paths may read from. Without it local paths need `allowUnsafe`. |
+| `emoji` | Twemoji on jsDelivr | URL template with `{code}` for Unicode emoji in `$textBox`; `false` draws them with fonts. |
+| `cdn` | `https://cdn.discordapp.com` | Where avatars and custom emoji come from. |
+
+`ext.engine` is the JavaScript side (`load`, `textBox`, `encode`, the `images` cache, ...). `parseColor`, `formatColor`, `layout`, `parseRich`, `decodeGif` and `probeSize` are exported too.
+
+## Concepts
+
+**Canvases.** `$createCanvas[name;w;h;background?]` creates a canvas and makes it current. `$useCanvas[name]` switches. Canvases live for one run; `$keepCanvas` keeps the current one in memory for later runs (`$useCanvas[name]` brings it back).
+
+**Styles.** Wherever a style is accepted you can pass a colour, `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(from 45deg, ...)` or `pattern(source, repeat)`. Gradients use CSS syntax and stretch over the shape being drawn, so `linear-gradient(to right, red, blue)` on a rect always goes edge to edge. Unknown colours are an error, not silent black.
+
+**Image sources.** `https://...`, `data:image/...`, `<svg ...>`, a user ID (avatar), `canvas:name`, `frame:N:source` (frame N of a GIF), a name given with `$loadImage[source;name]`, or a path inside `assets`. In DefeatScript source write `;` inside a data URI as `\;` (values from variables need no escaping).
+
+**Angles** are in degrees. **Opacity** accepts `0.5` or `50`.
+
+**Named options.** `$textBox` and the cards take `key=value` arguments in any order. Unknown keys are an error.
+
+## Functions
+
+Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`.
+
+### Canvas and output
+
+| Function | |
+| --- | --- |
+| `$createCanvas[name;width;height;background?]` | create and make current |
+| `$useCanvas[name]` `$deleteCanvas[name?]` `$keepCanvas[name?]` `$canvasExists[name]` | |
+| `$canvasSize[width\|height?;canvas?]` | object without a property |
+| `$resizeCanvas[width;height;crop\|scale?]` `$trimCanvas` `$clearCanvas` | |
+| `$attachCanvas[file?;canvas?;quality?]` | adds a file to the reply; format from the extension (`png`, `jpg`, `webp`, `avif`, `gif`) |
+| `$canvasBase64[format?;canvas?;quality?]` (`$canvasBuffer`) `$canvasDataUrl[format?;canvas?;quality?]` | |
+| `$saveCanvas[path;canvas?;quality?]` | unsafe: writes a file |
+
+### Shapes and paths
+
+| Function | |
+| --- | --- |
+| `$drawRect[x;y;w?;h?;style?;radius?;mode?;lineWidth?]` | `radius` is `10` or `10 10 0 0` |
+| `$drawCircle[x;y;r;style?;mode?;lineWidth?]` `$drawEllipse[x;y;rx;ry;style?;rotation?;mode?;lineWidth?]` | |
+| `$drawLine[x1;y1;x2;y2;style?;width?;cap?]` `$drawPolygon[x,y x,y ...;style?;mode?;lineWidth?]` | |
+| `$drawPath[svg path;style?;mode?;lineWidth?]` | e.g. `M0 0 L10 10 Z` |
+| `$beginPath` `$closePath` `$moveTo` `$lineTo` `$arc[x;y;r;start?;end?;ccw?]` `$arcTo` `$ellipse` `$bezierCurveTo` `$quadraticCurveTo` `$rect[x;y;w;h;radius?]` | |
+| `$fill[style?;nonzero\|evenodd?]` `$stroke[style?;width?]` `$clip[rule?]` `$fillStyle[style]` `$strokeStyle[style]` | |
+| `$lineWidth` `$lineJoin` `$lineCap` `$lineDash[5 3]` `$lineDashOffset` | |
+
+### State, transforms, effects
+
+| Function | |
+| --- | --- |
+| `$save` `$restore` | |
+| `$translate[x;y]` `$rotate[deg;x?;y?]` (around the centre by default) `$scale[x;y?]` `$transform[a..f]` `$setTransform[a..f]` `$resetTransform` `$getTransform` | |
+| `$blendMode[mode]` (`$compositeOperation`) `$opacity[n]` | all 26 canvas blend modes |
+| `$shadow[color;blur?;x?;y?]` (`$shadowOptions`) `$clearShadow` `$imageSmoothing[bool;quality?]` | |
+| `$filter[css]` `$addFilter[css]` `$removeFilter[name]` `$clearFilter` `$getFilter` | for the next draws: `blur(4px) grayscale(1) brightness(1.2) contrast(2) sepia(1) invert(1) hue-rotate(90deg) saturate(2) drop-shadow(...)` |
+| `$applyFilter[css;x?;y?;w?;h?]` | filters what is already drawn |
+
+### Text and fonts
+
+| Function | |
+| --- | --- |
+| `$font[bold 24px Inter]` (or just a size) `$textAlign` `$textBaseline` `$letterSpacing` `$wordSpacing` `$fontVariantCaps` | |
+| `$drawText[text;x;y;style?;font?;maxWidth?;fill\|stroke?;lineWidth?]` | fast single line |
+| `$measureText[text;font?;property?]` | width or any TextMetrics field |
+| `$textBox[text;x;y;width;options...]` | `height` `font` (family, list for fallbacks) `size` `weight` `color` `align=left\|center\|right` `valign=top\|middle\|bottom` `lineHeight` `maxLines` `ellipsis` `minSize` `fit=true` |
+| `$registerFont[source;family]` `$fontFamilies` `$fontExists[family]` | source is a URL, data URI or asset path |
+
+### Images, pixels, colours
+
+| Function | |
+| --- | --- |
+| `$drawImage[source;x;y;w?;h?;radius?;fill\|cover\|contain?]` | `radius=circle` for a circle; with both sizes the default fit is `cover` |
+| `$drawImageArea[source;sx;sy;sw;sh;x;y;w;h]` | |
+| `$loadImage[source;name?]` (`$preloadImage`) `$imageSize[source;width\|height?]` `$deleteImage[source]` `$clearImageCache` (`$clearCanvasCache`) | |
+| `$avatarCircle[source;x;y;size;border?;borderColor?;circle\|rounded\|square?]` | |
+| `$progressBar[x;y;w;h;value;max?;color?;background?;radius?;horizontal\|vertical?]` | `background=none` to skip |
+| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | |
+| `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | |
+| `$parseColor[colour;hex\|hexa\|rgb\|rgba\|hsl\|int\|array?]` (`$convertColor`) `$isColor` `$hexToRgb` `$hexToRgba` `$rgbToHex` `$rgbaToHex` | |
+
+### GIF
+
+| Function | |
+| --- | --- |
+| `$addFrame[delay?;canvas?]` | snapshot the canvas as a frame (ms) |
+| `$deleteFrame[index?]` `$clearFrames` `$frameCount` `$gifLoops[n]` (`$setEncoderLoops`, 0 = forever) | |
+| `$attachGif[file?;canvas?]` | also `$attachCanvas[x.gif]` |
+| `$gifInfo[source;width\|height\|frames\|loops\|duration?]` `$gifFrameDelay[source;index]` | decoded with a built-in decoder |
+
+Animated avatar example (`$userAvatar` returns a GIF URL for animated avatars):
+
+```
+$let[url;$userAvatar]
+$createCanvas[a;128;128]
+$loop[$gifInfo[$get[url];frames];$clearCanvas$drawImage[frame:$sub[$get[i];1]:$get[url];0;0;128;128;circle]$addFrame[$gifFrameDelay[$get[url];$sub[$get[i];1]]];i;true]
+$attachGif[avatar.gif]
+```
+
+### Layout
+
+| Function | |
+| --- | --- |
+| `$layout[row\|column;area;gap;name=size...]` | `area` is `x y w h`, a box name, or empty for the canvas; sizes are px, `%`, `Nfr` or nothing (`1fr`) |
+| `$box[name;x\|y\|width\|height\|centerX\|centerY\|right\|bottom?]` | |
+
+```
+$layout[row;20 20 760 260;20;avatar=220;info]
+$layout[column;info;10;name=1fr;bar=40]
+$avatarCircle[$authorID;$box[avatar;x];$box[avatar;y];220]
+$textBox[**$username**;$box[name;x];$box[name;y];$box[name;width];height=$box[name;height];fit=true]
+```
+
+### Cards
+
+All take `key=value` options and create a canvas (named after the card unless `name=` is given) that stays current, so you can draw more on top before attaching.
+
+| Function | Options |
+| --- | --- |
+| `$rankCard` (934×282) | `user` `avatar` `username` `level` `rank` `xp` `needed` `background` `accent` `status=online\|idle\|dnd\|offline` `font` `name` |
+| `$welcomeCard` (1024×450) | `user` `avatar` `username` `title` `subtitle` `background` `accent` `font` `name` |
+| `$profileCard` (800×500) | `user` `avatar` `username` `bio` `stats=Label:Value\|Label:Value` `banner` `background` `accent` `font` `name` |
+
+`background` and `banner` accept a style or an image source (drawn with `cover`).
+
+## Compared with the legacy syntax's canvas extension
+
+| Capability | Here | Improvement |
+| --- | --- | --- |
+| Canvas create/delete/size/resize/trim | `$createCanvas` `$deleteCanvas` `$canvasSize` `$resizeCanvas` `$trimCanvas` | current canvas: no name on every call; background on create; resize can scale; canvases can be kept across runs |
+| Attach / buffer / data URL / save | `$attachCanvas` `$canvasBase64` `$canvasDataUrl` `$saveCanvas` | format from the file name, works on the current canvas, AVIF included, synchronous encoding, file writes gated by `allowUnsafe` |
+| drawRect / drawText / drawImage / drawImageArea / putPixels | same names | gradients sized to the shape, `cover`/`contain` fit, `circle` radius, strokes with their own width, no leaking style state |
+| Paths, lines, curves | same names, plus `$drawPath` (SVG), `$drawPolygon`, `$drawLine`, `$drawCircle`, `$drawEllipse` | angles in degrees, SVG path strings |
+| Gradients (`new*Gradient`, `addColorStop`) | CSS `linear/radial/conic-gradient(...)` anywhere a style goes | one string instead of four calls and a named gradient |
+| Patterns | `pattern(source, repeat)` | any image source, including another canvas |
+| Filters | `$filter` `$addFilter` `$removeFilter` `$clearFilter` `$getFilter` + `$applyFilter` | can filter pixels already drawn |
+| Composite operation, opacity, shadow, save/restore, transforms | same names (+`$blendMode`, `$clearShadow`) | `$rotate` pivot optional |
+| Text: font, align, baseline, spacing, caps, measure | same names | `$font[32]` keeps the family; `$measureText` returns any metric |
+| Text wrapping, emoji | `$textBox` | ellipsis on the last line, auto-shrink to fit, vertical alignment, line height, bold/italic/colour spans, Unicode emoji images, custom emoji |
+| registerFont / fontFamilies | `$registerFont` `$fontFamilies` `$fontExists` | fonts from URLs with limits |
+| loadImage / preloadImage / imageSize / deleteImage / clear cache | same names | shared LRU cache with TTL and byte budget, deduped downloads, timeouts, size and content-type checks, header-based bomb rejection, avatars by user ID |
+| Progress bar / bar data | `$progressBar` | value/max, vertical, background `none` |
+| Rect align / baseline helpers | `$layout` `$box` | rows/columns with px, % and fr sizes |
+| Canvas components | cards + `$layout` | built-in rank, welcome and profile cards |
+| GIF encoder (encoder objects, frames, palettes, loops) | `$addFrame` `$attachGif` `$gifLoops` `$deleteFrame` `$frameCount` | a canvas is the encoder: draw, `$addFrame`, attach |
+| GIF decoder (decoder objects, read next frame, options) | `$gifInfo` `$gifFrameDelay` `frame:N:source` | random access to fully composited frames |
+| NeuQuant / colour maps | handled inside the GIF encoder | nothing to manage |
+| Lottie | `$drawLottie` `$lottieInfo` | |
+| hex/rgb conversions | `$parseColor` + the same four helpers | names, hsl, Discord ints, invalid input is an error |
+| getPixels | `$getPixel` `$getPixels` | single-pixel read in any colour format |
+
+## Development
+
+```sh
+bun test           # tests
+bun run typecheck
+bun run lint
+bun run bench      # rank card ops/sec
+bun run build && bun run smoke   # dist on Node (deno run -A test/smoke.mjs for Deno)
+```
+
+## License
+
+See [LICENSE](LICENSE).

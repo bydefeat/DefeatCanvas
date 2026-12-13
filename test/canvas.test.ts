@@ -1,0 +1,527 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
+import { createCanvas, GifEncoder } from "@napi-rs/canvas"
+import {
+  type CanvasOptions,
+  decodeGif,
+  defeatCanvas,
+  emojiCode,
+  flex,
+  formatColor,
+  isColor,
+  LRU,
+  layout,
+  parseColor,
+  parseRich,
+  probeSize,
+} from "@/index"
+
+const png = (w: number, h: number, color = "#ff0000") => {
+  const c = createCanvas(w, h)
+  const x = c.getContext("2d")
+  x.fillStyle = color
+  x.fillRect(0, 0, w, h)
+  return new Uint8Array(c.encodeSync("png"))
+}
+
+const hits = new Map<string, number>()
+const server = Bun.serve({
+  port: 0,
+  async fetch(req) {
+    const path = new URL(req.url).pathname
+    hits.set(path, (hits.get(path) ?? 0) + 1)
+    if (path === "/red.png" || path.startsWith("/avatars/"))
+      return new Response(png(10, 10), { headers: { "content-type": "image/png" } })
+    if (path === "/embed/avatars/0.png")
+      return new Response(png(10, 10, "#00ff00"), { headers: { "content-type": "image/png" } })
+    if (path === "/html") return new Response("<html></html>", { headers: { "content-type": "text/html" } })
+    if (path === "/fake.png") return new Response("not really a png", { headers: { "content-type": "image/png" } })
+    if (path === "/big") return new Response(new Uint8Array(2_000_000), { headers: { "content-type": "image/png" } })
+    if (path === "/slow") {
+      await Bun.sleep(500)
+      return new Response(png(2, 2), { headers: { "content-type": "image/png" } })
+    }
+    if (path === "/bomb.png") {
+      const b = png(2, 2)
+      new DataView(b.buffer, b.byteOffset).setUint32(16, 100_000)
+      new DataView(b.buffer, b.byteOffset).setUint32(20, 100_000)
+      return new Response(b, { headers: { "content-type": "image/png" } })
+    }
+    if (path === "/anim.gif") {
+      const enc = new GifEncoder(4, 4, { repeat: 0 })
+      enc.addFrame(new Uint8Array(64).fill(255), 4, 4, { delay: 30 })
+      const blue = new Uint8Array(64)
+      for (let i = 0; i < 16; i++) blue.set([0, 0, 255, 255], i * 4)
+      enc.addFrame(blue, 4, 4, { delay: 60 })
+      return new Response(new Uint8Array(enc.finish()), { headers: { "content-type": "image/gif" } })
+    }
+    return new Response("missing", { status: 404 })
+  },
+})
+const base = `http://localhost:${server.port}`
+const dirs: string[] = []
+afterAll(() => {
+  server.stop(true)
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
+})
+
+const MSG = {
+  id: "m1",
+  channel_id: "c1",
+  guild_id: "g1",
+  author: { id: "175928847299117063", username: "alice", global_name: "Alice" },
+}
+
+const setup = (options: CanvasOptions = {}, allowUnsafe = false) => {
+  const ext = defeatCanvas({ emoji: false, cdn: base, ...options })
+  const client = new DefeatClient({ token: "t", extensions: [ext], allowUnsafe })
+  client.cache.users.set(MSG.author.id, { ...MSG.author, avatar: "abc", discriminator: "0" } as never)
+  let container = new Container()
+  const exec = (code: string) => {
+    container = new Container()
+    return run(compile(code, client.registry, { allowUnsafe }), { data: { client, container, message: MSG, args: [] } })
+  }
+  return { ext, client, exec, files: () => container.files }
+}
+
+const px = (code: string, ...points: [number, number][]) => {
+  const { exec } = setup()
+  return exec(`${code}${points.map(([x, y]) => `$getPixel[${x};${y}]`).join("|")}`)
+}
+
+describe("registration", () => {
+  test("adds functions without shadowing any core function", () => {
+    const core = new Set(new DefeatClient({ token: "t" }).registry.names())
+    const names =
+      defeatCanvas().functions?.flatMap((f) => ("functions" in f ? f.functions : [f]).map((x) => x.name)) ?? []
+    expect(names.length).toBeGreaterThan(100)
+    expect(names.filter((n) => core.has(n))).toEqual([])
+    expect(new Set(names).size).toBe(names.length)
+  })
+
+  test("$saveCanvas is unsafe", () => {
+    const { client } = setup()
+    expect(() => compile("$createCanvas[a;1;1]$saveCanvas[x.png]", client.registry)).toThrow(/unsafe/)
+  })
+})
+
+describe("colours", () => {
+  test("parses names, hex, rgb, hsl, Discord ints and bare hex", () => {
+    expect(parseColor("red")).toBe("#ff0000")
+    expect(parseColor("#abc")).toBe("#aabbcc")
+    expect(parseColor("rgba(255, 0, 0, 0.5)")).toBe("rgba(255, 0, 0, 0.5)")
+    expect(parseColor("hsl(120, 100%, 50%)")).toBe("#00ff00")
+    expect(parseColor("5793266")).toBe("#5865f2")
+    expect(parseColor("0")).toBe("#000000")
+    expect(parseColor("ff8800")).toBe("#ff8800")
+    expect(parseColor("#010203")).toBe("#010203")
+    expect(() => parseColor("notacolour")).toThrow(/Invalid colour/)
+    expect(() => parseColor("#ggg")).toThrow()
+    expect(isColor("rebeccapurple")).toBe(true)
+  })
+
+  test("converts between formats", () => {
+    expect(formatColor("#5865f2", "int")).toBe(5793266)
+    expect(formatColor("red", "rgb")).toBe("rgb(255, 0, 0)")
+    expect(formatColor("rgba(0,0,255,0.5)", "hexa")).toBe("#0000ff80")
+    expect(formatColor("#00ff00", "hsl")).toBe("hsl(120, 100%, 50%)")
+    expect(formatColor("white", "array")).toEqual([255, 255, 255, 1])
+    const { exec } = setup()
+    expect(exec("$parseColor[16711680]|$hexToRgb[#00f]|$rgbaToHex[rgba(255,255,255,0)]|$isColor[nope]")).toBe(
+      "#ff0000|rgb(0, 0, 255)|#ffffff00|false",
+    )
+  })
+})
+
+describe("text layout", () => {
+  const measure = (t: string) => t.length * 10
+  const opts = { size: 10, family: "x", maxWidth: 100, measure }
+  const text = (l: ReturnType<typeof layout>) =>
+    l.lines.map((line) =>
+      line
+        .map((p) => p.text)
+        .join("")
+        .trimEnd(),
+    )
+
+  test("wraps words greedily and honours newlines", () => {
+    const l = layout([{ text: "aaa bbb ccc ddd\neee" }], opts)
+    expect(text(l)).toEqual(["aaa bbb", "ccc ddd", "eee"])
+    expect(l.widths).toEqual([70, 70, 30])
+  })
+
+  test("breaks words longer than the line by character", () => {
+    expect(text(layout([{ text: "ab abcdefghijklmnop" }], opts))).toEqual(["ab abcdefg", "hijklmnop"])
+  })
+
+  test("max lines adds an ellipsis that fits", () => {
+    const l = layout([{ text: "aaaa bbbb cccc dddd eeee ffff" }], { ...opts, maxLines: 2, ellipsis: "..." })
+    expect(l.truncated).toBe(true)
+    expect(text(l)).toEqual(["aaaa bbbb", "cccc dd..."])
+    expect(l.widths[1]).toBeLessThanOrEqual(100)
+  })
+
+  test("max height limits lines", () => {
+    const l = layout([{ text: "a b c d e f g h i j k l m n o p q r s t u v" }], {
+      ...opts,
+      maxWidth: 30,
+      maxHeight: 36,
+    })
+    expect(l.lines.length).toBe(3)
+    expect(l.truncated).toBe(true)
+  })
+
+  test("auto-fit picks the largest size that fits", () => {
+    const scaled = (t: string, font: string) => t.length * Number(/(\d+)px/.exec(font)?.[1])
+    const l = layout([{ text: "hello world" }], { ...opts, measure: scaled, size: 40, minSize: 4, maxLines: 1 })
+    expect(l.size).toBe(9)
+    expect(l.truncated).toBe(false)
+    const tiny = layout([{ text: "hello world" }], { ...opts, measure: scaled, size: 40, minSize: 20, maxLines: 1 })
+    expect(tiny.size).toBe(20)
+    expect(tiny.truncated).toBe(true)
+  })
+
+  test("parses rich text spans and emoji", () => {
+    const spans = parseRich("a **b** *c* <#f00>d</> \\*e <:x:123456789012345678> 👍🏽", isColor, "e/{code}", "cdn")
+    expect(spans.map((s) => [s.text, !!s.bold, !!s.italic, s.color ?? "", s.emoji ?? ""])).toEqual([
+      ["a ", false, false, "", ""],
+      ["b", true, false, "", ""],
+      [" ", false, false, "", ""],
+      ["c", false, true, "", ""],
+      [" ", false, false, "", ""],
+      ["d", false, false, "#f00", ""],
+      [" *e ", false, false, "", ""],
+      ["", false, false, "", "cdn/emojis/123456789012345678.png"],
+      [" ", false, false, "", ""],
+      ["👍🏽", false, false, "", "e/1f44d-1f3fd"],
+    ])
+    expect(parseRich("<@123> <notacolour>", isColor)[0]?.text).toBe("<@123> <notacolour>")
+    expect(emojiCode("❤️")).toBe("2764")
+    expect(emojiCode("👨‍👩‍👧")).toBe("1f468-200d-1f469-200d-1f467")
+  })
+
+  test("$textBox draws wrapped, coloured text", () => {
+    const out = px(
+      "$createCanvas[t;200;100;#000]$textBox[<#00ff00>████ ████ ████</>;0;0;200;size=40;lineHeight=1]",
+      [10, 20],
+      [10, 60],
+      [190, 90],
+    )
+    expect(out).toBe("#00ff00|#00ff00|#000000")
+  })
+
+  test("$textBox rejects unknown options", () => {
+    const { exec } = setup()
+    expect(() => exec("$createCanvas[t;10;10]$textBox[x;0;0;10;colour=red]")).toThrow(/unknown option "colour"/)
+  })
+
+  test("$measureText measures with the given font", () => {
+    const { exec } = setup()
+    expect(Number(exec("$measureText[hello;20px sans-serif]"))).toBeGreaterThan(
+      Number(exec("$measureText[hello;10px sans-serif]")),
+    )
+  })
+})
+
+describe("drawing", () => {
+  test("shapes fill the right pixels", () => {
+    expect(px("$createCanvas[a;20;20]$drawRect[5;5;10;10;blue]", [10, 10], [2, 2])).toBe("#0000ff|#00000000")
+    expect(px("$createCanvas[a;20;20]$drawCircle[10;10;5;red]", [10, 10], [1, 1])).toBe("#ff0000|#00000000")
+    expect(px("$createCanvas[a;20;20;white]$drawRect[0;0;20;20;;0;clear]", [5, 5])).toBe("#00000000")
+    expect(px("$createCanvas[a;20;20]$drawPolygon[0,0 20,0 0,20;lime]", [2, 2], [18, 18])).toBe("#00ff00|#00000000")
+    expect(px("$createCanvas[a;20;20]$drawPath[M0 0 H20 V10 H0 Z;#123456]", [5, 5], [5, 15])).toBe("#123456|#00000000")
+    expect(px("$createCanvas[a;20;20]$drawLine[0;10;20;10;red;4]", [10, 10], [10, 2])).toBe("#ff0000|#00000000")
+    expect(px("$createCanvas[a;20;20]$beginPath$rect[0;0;10;20]$fill[#ff00ff]", [5, 5], [15, 5])).toBe(
+      "#ff00ff|#00000000",
+    )
+  })
+
+  test("gradients span the shape's own box", () => {
+    expect(
+      px("$createCanvas[a;100;10]$drawRect[0;0;100;10;linear-gradient(to right, red, blue)]", [1, 5], [98, 5]),
+    ).toMatch(/^#f[a-f0-9]00[0-9a-f]{2}\|#0[0-9a-f]00f[a-f]$/)
+    expect(
+      px("$createCanvas[a;100;10]$drawRect[50;0;50;10;linear-gradient(90deg, #000 0%, #fff 100%)]", [51, 5]),
+    ).toMatch(/^#0/)
+    expect(px("$createCanvas[a;20;20]$drawRect[0;0;20;20;radial-gradient(white, black)]", [10, 10], [0, 0])).toMatch(
+      /^#f[0-9a-f]{5}\|#[0-3]/,
+    )
+  })
+
+  test("compositing, opacity, filters, clipping and transforms", () => {
+    expect(px("$createCanvas[a;10;10;#ffff00]$blendMode[multiply]$drawRect[0;0;10;10;#00ffff]", [5, 5])).toBe("#00ff00")
+    expect(px("$createCanvas[a;10;10;#000]$opacity[0.5]$drawRect[0;0;10;10;#fff]", [5, 5])).toBe("#808080")
+    expect(px("$createCanvas[a;10;10;#ff0000]$applyFilter[grayscale(100%)]", [5, 5])).toBe("#363636")
+    expect(px("$createCanvas[a;10;10;#ff0000]$applyFilter[invert(100%);0;0;5;10]", [2, 5], [8, 5])).toBe(
+      "#00ffff|#ff0000",
+    )
+    expect(px("$createCanvas[a;10;10]$beginPath$rect[0;0;5;10]$clip$drawRect[0;0;10;10;red]", [2, 2], [8, 8])).toBe(
+      "#ff0000|#00000000",
+    )
+    expect(px("$createCanvas[a;20;20]$translate[10;10]$drawRect[0;0;5;5;red]", [12, 12], [2, 2])).toBe(
+      "#ff0000|#00000000",
+    )
+    expect(px("$createCanvas[a;20;20]$rotate[90]$drawRect[0;0;20;5;red]", [17, 10], [10, 2])).toBe("#ff0000|#00000000")
+    expect(px("$createCanvas[a;20;20]$scale[2]$drawRect[0;0;5;5;red]", [8, 8], [12, 12])).toBe("#ff0000|#00000000")
+    const { exec } = setup()
+    expect(exec("$createCanvas[a;1;1]$translate[3;4]$getTransform")).toBe("[1,0,0,1,3,4]")
+    expect(exec("$createCanvas[a;1;1]$filter[blur(2px)]$addFilter[sepia(1)]$removeFilter[blur]$getFilter")).toBe(
+      "sepia(1)",
+    )
+  })
+
+  test("pixels can be written and read", () => {
+    const { exec } = setup()
+    expect(exec("$createCanvas[a;2;1]$setPixels[0;0;2;1;red, rgba(0,0,255,0.5)]$getPixels[0;0;2;1]")).toBe(
+      '["#ff0000ff","#0000ff80"]',
+    )
+    expect(exec("$createCanvas[a;1;1;#5865f2]$getPixel[0;0;int]")).toBe("5793266")
+  })
+
+  test("canvases are named, switchable, resizable and trimmable", () => {
+    const { exec } = setup()
+    expect(
+      exec(
+        "$createCanvas[a;10;10]$createCanvas[b;5;5]$canvasSize[width]-$useCanvas[a]$canvasSize[width]-$canvasSize[height;b]",
+      ),
+    ).toBe("5-10-5")
+    expect(exec("$createCanvas[a;20;20]$drawRect[5;6;4;3;red]$trimCanvas$canvasSize")).toBe('{"width":4,"height":3}')
+    expect(
+      exec("$createCanvas[a;4;4;red]$resizeCanvas[8;2;scale]$canvasSize[width]x$canvasSize[height]$getPixel[7;1]"),
+    ).toBe("8x2#ff0000")
+    expect(() => exec("$drawRect[0;0;1;1;red]")).toThrow(/No canvas yet/)
+    expect(() => exec("$createCanvas[a;5000;10]")).toThrow(/between 1 and 4096/)
+    expect(() => exec("$createCanvas[a;10;10]$useCanvas[zzz]")).toThrow(/No canvas named/)
+  })
+
+  test("kept canvases survive across runs", () => {
+    const { exec } = setup({ keep: 1 })
+    exec("$createCanvas[k;3;3;red]$keepCanvas")
+    expect(exec("$canvasExists[k]$useCanvas[k]$getPixel[1;1]")).toBe("true#ff0000")
+    exec("$createCanvas[j;1;1]$keepCanvas")
+    expect(exec("$canvasExists[k]")).toBe("false")
+  })
+
+  test("layout boxes split rows and columns", () => {
+    expect(flex(100, 10, ["20", "1fr", "2fr"])).toEqual([20, 20, 40])
+    expect(flex(100, 0, ["50%", "auto"])).toEqual([50, 50])
+    const { exec } = setup()
+    expect(
+      exec(
+        "$createCanvas[a;300;100]$layout[row;;10;avatar=100;info]$layout[column;info;0;top=1fr;bottom=1fr]$box[info;x] $box[bottom;y] $box[bottom;width]",
+      ),
+    ).toBe("110 50 190")
+  })
+})
+
+describe("images", () => {
+  test("draws data URIs, canvases and SVG with fit modes and radius", () => {
+    const uri = `data:image/png\\;base64,${Buffer.from(png(10, 20, "#00ff00")).toString("base64")}`
+    expect(px(`$createCanvas[a;20;20]$drawImage[${uri};0;0;20;20;;contain]`, [10, 10], [1, 10])).toBe(
+      "#00ff00|#00000000",
+    )
+    expect(px(`$createCanvas[a;20;20]$drawImage[${uri};0;0;20;20]`, [1, 1])).toBe("#00ff00")
+    expect(px(`$createCanvas[a;20;20]$drawImage[${uri};0;0;20;20;circle]`, [0, 0], [10, 10])).toBe("#00000000|#00ff00")
+    expect(px("$createCanvas[src;4;4;blue]$createCanvas[dst;8;8]$drawImage[canvas:src;0;0;8;8]", [7, 7])).toBe(
+      "#0000ff",
+    )
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="red"/></svg>'
+    expect(px(`$createCanvas[a;4;4]$drawImage[${svg};0;0]`, [2, 2])).toBe("#ff0000")
+  })
+
+  test("fetches once, caches and dedupes concurrent loads", async () => {
+    const { exec } = setup()
+    hits.delete("/red.png")
+    const out = await exec(
+      `$createCanvas[a;10;10]$drawImage[${base}/red.png;0;0]$drawImage[${base}/red.png;0;0]$getPixel[5;5]`,
+    )
+    expect(out).toBe("#ff0000")
+    await exec(`$imageSize[${base}/red.png;width]`)
+    expect(hits.get("/red.png")).toBe(1)
+    const { exec: other } = setup()
+    hits.delete("/red.png")
+    await Promise.all([other(`$loadImage[${base}/red.png]`), other(`$loadImage[${base}/red.png]`)])
+    expect(hits.get("/red.png")).toBe(1)
+  })
+
+  test("rejects non-images, oversized bodies, decompression bombs and slow servers", async () => {
+    const { exec } = setup({ maxImageBytes: 1_000_000, fetchTimeout: 100 })
+    await expect(exec(`$loadImage[${base}/html]`)).rejects.toThrow(/not an image/)
+    await expect(exec(`$loadImage[${base}/fake.png]`)).rejects.toThrow(/not a supported image/)
+    await expect(exec(`$loadImage[${base}/big]`)).rejects.toThrow(/larger than/)
+    await expect(exec(`$loadImage[${base}/bomb.png]`)).rejects.toThrow(/too large/)
+    await expect(exec(`$loadImage[${base}/slow]`)).rejects.toThrow(/timed out/)
+    await expect(exec(`$loadImage[${base}/nope.png]`)).rejects.toThrow(/status 404/)
+  })
+
+  test("resolves Discord user IDs to avatars", async () => {
+    const { exec } = setup()
+    expect(await exec(`$createCanvas[a;10;10]$drawImage[${MSG.author.id};0;0]$getPixel[5;5]`)).toBe("#ff0000")
+    expect(hits.get("/avatars/175928847299117063/abc.png")).toBe(1)
+  })
+
+  test("local files need the assets folder or allowUnsafe", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "defeatcanvas-"))
+    dirs.push(dir)
+    writeFileSync(join(dir, "bg.png"), png(2, 2, "#0000ff"))
+    expect(() => setup().exec("$loadImage[bg.png]")).toThrow(/assets option or allowUnsafe/)
+    const { exec } = setup({ assets: dir })
+    expect(await exec("$createCanvas[a;2;2]$drawImage[bg.png;0;0]$getPixel[1;1]")).toBe("#0000ff")
+    expect(() => exec("$loadImage[../secret.png]")).toThrow(/outside the assets folder/)
+    expect(
+      await setup({}, true).exec(
+        `$createCanvas[a;2;2]$drawImage[${join(dir, "bg.png").replaceAll("\\", "/")};0;0]$getPixel[0;0]`,
+      ),
+    ).toBe("#0000ff")
+  })
+
+  test("LRU evicts by size and expires by TTL", async () => {
+    const lru = new LRU<string>(10, 30)
+    lru.set("a", "A", 4)
+    lru.set("b", "B", 4)
+    lru.get("a")
+    lru.set("c", "C", 4)
+    expect([lru.get("a"), lru.get("b"), lru.get("c")]).toEqual(["A", undefined, "C"])
+    lru.set("huge", "H", 11)
+    expect(lru.get("huge")).toBeUndefined()
+    await Bun.sleep(40)
+    expect(lru.get("a")).toBeUndefined()
+    expect(lru.size).toBe(4)
+  })
+
+  test("probes image headers without decoding", () => {
+    expect(probeSize(png(7, 3))).toEqual({ type: "png", width: 7, height: 3 })
+    const c = createCanvas(9, 5)
+    expect(probeSize(c.encodeSync("jpeg"))).toEqual({ type: "jpeg", width: 9, height: 5 })
+    expect(probeSize(c.encodeSync("webp", 80))).toMatchObject({ type: "webp", width: 9, height: 5 })
+    expect(probeSize(c.encodeSync("webp", 100))).toMatchObject({ type: "webp", width: 9, height: 5 })
+    expect(probeSize(new TextEncoder().encode("hello"))).toBeUndefined()
+  })
+})
+
+describe("output", () => {
+  test("attaches to the message container in the format of the file name", () => {
+    const { exec, files } = setup()
+    exec("$createCanvas[card;10;10;red]$attachCanvas")
+    expect(files()[0]?.name).toBe("card.png")
+    exec("$createCanvas[card;10;10;red]$attachCanvas[x.webp]$attachCanvas[y.jpg;;50]$attachCanvas[z.avif]")
+    const [webp, jpg, avif] = files().map((f) => f.data as Uint8Array)
+    expect(probeSize(webp as Uint8Array)?.type).toBe("webp")
+    expect(probeSize(jpg as Uint8Array)?.type).toBe("jpeg")
+    expect(probeSize(avif as Uint8Array)?.type).toBe("avif")
+    expect(files().map((f) => f.name)).toEqual(["x.webp", "y.jpg", "z.avif"])
+  })
+
+  test("base64 and data URLs", () => {
+    const { exec } = setup()
+    const b64 = exec("$createCanvas[a;3;2]$canvasBase64") as string
+    expect(probeSize(Buffer.from(b64, "base64"))).toEqual({ type: "png", width: 3, height: 2 })
+    expect(exec("$createCanvas[a;3;2]$canvasDataUrl[jpeg]")).toStartWith("data:image/jpeg;base64,/9j/")
+  })
+
+  test("saves files only with allowUnsafe", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "defeatcanvas-"))
+    dirs.push(dir)
+    const file = join(dir, "out.png").replaceAll("\\", "/")
+    await setup({}, true).exec(`$createCanvas[a;3;3;red]$saveCanvas[${file}]`)
+    expect(probeSize(new Uint8Array(await Bun.file(file).arrayBuffer()))?.width).toBe(3)
+  })
+})
+
+describe("gif", () => {
+  test("animated GIF round-trips through our own decoder", () => {
+    const { exec, files } = setup()
+    exec(
+      "$createCanvas[g;8;8;#ff0000]$addFrame[50]$drawRect[0;0;8;8;#0000ff]$addFrame[120]$drawRect[0;0;4;8;#00ff00]$addFrame$gifLoops[3]$frameCount$attachGif[anim]",
+    )
+    const file = files()[0]
+    expect(file?.name).toBe("anim.gif")
+    const gif = decodeGif(file?.data as Uint8Array)
+    expect([gif.width, gif.height, gif.loops, gif.frames.length]).toEqual([8, 8, 3, 3])
+    expect(gif.frames.map((f) => f.delay)).toEqual([50, 120, 100])
+    const at = (f: number, x: number, y: number) => {
+      const d = gif.frames[f]?.data as Uint8ClampedArray
+      const i = (y * 8 + x) * 4
+      return [d[i], d[i + 1], d[i + 2], d[i + 3]]
+    }
+    expect(at(0, 3, 3)).toEqual([255, 0, 0, 255])
+    expect(at(1, 3, 3)).toEqual([0, 0, 255, 255])
+    expect(at(2, 1, 1)).toEqual([0, 255, 0, 255])
+    expect(at(2, 6, 1)).toEqual([0, 0, 255, 255])
+  })
+
+  test("decodes a larger noisy GIF exactly where the palette allows", () => {
+    const enc = new GifEncoder(64, 48, { repeat: 0 })
+    const data = new Uint8Array(64 * 48 * 4)
+    for (let i = 0; i < 64 * 48; i++)
+      data.set([(i * 37) % 4 === 0 ? 255 : 0, (i * 13) % 3 === 0 ? 255 : 0, 0, 255], i * 4)
+    enc.addFrame(data, 64, 48, { delay: 40 })
+    const g = decodeGif(enc.finish())
+    expect(g.frames.length).toBe(1)
+    let wrong = 0
+    for (let i = 0; i < data.length; i++)
+      if (Math.abs((g.frames[0]?.data[i] as number) - (data[i] as number)) > 8) wrong++
+    expect(wrong).toBe(0)
+  })
+
+  test("frames of a remote GIF can be drawn and inspected", async () => {
+    const { exec } = setup()
+    expect(
+      await exec(
+        `$gifInfo[${base}/anim.gif;frames]/$gifInfo[${base}/anim.gif;duration]/$gifFrameDelay[${base}/anim.gif;1]`,
+      ),
+    ).toBe("2/90/60")
+    expect(await exec(`$createCanvas[a;4;4]$drawImage[frame:1:${base}/anim.gif;0;0]$getPixel[2;2]`)).toBe("#0000ff")
+    await expect((async () => exec(`$createCanvas[a;4;4]$drawImage[frame:9:${base}/anim.gif;0;0]`))()).rejects.toThrow(
+      /no frame 9/,
+    )
+  })
+
+  test("frame count is capped", () => {
+    const { exec } = setup({ maxFrames: 2 })
+    expect(() => exec("$createCanvas[g;2;2]$addFrame$addFrame$addFrame")).toThrow(/at most 2 frames/)
+    expect(() => setup({ cacheBytes: 100 }).exec("$createCanvas[g;4;4]$addFrame$addFrame$addFrame")).toThrow(
+      /at most 1 frames/,
+    )
+  })
+})
+
+describe("builders", () => {
+  test("progress bar fills proportionally", () => {
+    expect(px("$createCanvas[a;100;10]$progressBar[0;0;100;10;25;100;red;blue;0]", [10, 5], [50, 5])).toBe(
+      "#ff0000|#0000ff",
+    )
+    expect(px("$createCanvas[a;10;100]$progressBar[0;0;10;100;3;4;red;none;0;vertical]", [5, 10], [5, 50])).toBe(
+      "#00000000|#ff0000",
+    )
+  })
+
+  test("avatar circle draws a bordered round image", async () => {
+    const out = await setup().exec(
+      `$createCanvas[a;40;40]$avatarCircle[${base}/red.png;5;5;30;5;#00ff00]$getPixel[20;20]|$getPixel[20;2]|$getPixel[1;1]`,
+    )
+    expect(out).toBe("#ff0000|#00ff00|#00000000")
+  })
+
+  test("rank, welcome and profile cards default to the message author", async () => {
+    const { exec, files } = setup()
+    hits.delete("/avatars/175928847299117063/abc.png")
+    await exec(
+      "$rankCard[level=5;xp=50;needed=100;rank=2]$attachCanvas$welcomeCard[subtitle=hi]$attachCanvas$profileCard[bio=hello;stats=Coins:5|Level:2]$attachCanvas",
+    )
+    expect(files().map((f) => [f.name, probeSize(f.data as Uint8Array)?.width])).toEqual([
+      ["rankCard.png", 934],
+      ["welcomeCard.png", 1024],
+      ["profileCard.png", 800],
+    ])
+    expect(hits.get("/avatars/175928847299117063/abc.png")).toBe(1)
+    const { exec: e2 } = setup()
+    expect(
+      await e2("$rankCard[avatar=;level=1;xp=60;needed=100;accent=#00ff00]$getPixel[300;205]|$getPixel[880;205]"),
+    ).toBe("#00ff00|#484b4e")
+  })
+})

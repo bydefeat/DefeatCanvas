@@ -1,0 +1,38 @@
+{
+  "name": "@bydefeat/canvas",
+  "version": "0.0.0",
+  "description": "Official image and canvas extension for DefeatScript: cards, text layout, images, GIFs.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": "github:bydefeat/DefeatCanvas",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external @napi-rs/canvas --external @bydefeat/defeatscript && tsc -p tsconfig.build.json",
+    "bench": "bun bench/bench.ts",
+    "smoke": "node test/smoke.mjs"
+  },
+  "dependencies": {
+    "@bydefeat/defeatscript": "file:../DefeatScript",
+    "@napi-rs/canvas": "^1.2.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
