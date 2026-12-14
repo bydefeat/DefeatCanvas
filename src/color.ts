@@ -3,6 +3,7 @@ import { createCanvas } from "@napi-rs/canvas"
 
 const probe = createCanvas(1, 1).getContext("2d")
 const SENTINEL = "#010203"
+const OTHER = "#040506"
 
 export type RGBA = [number, number, number, number]
 
@@ -10,11 +11,15 @@ export const parseColor = (input: string): string => {
   const s = input.trim()
   if (/^\d{1,8}$/.test(s) && Number(s) <= 0xffffff) return `#${Number(s).toString(16).padStart(6, "0")}`
   if (/^(0x)?[0-9a-f]{6}$/i.test(s)) return `#${s.slice(-6)}`
-  probe.fillStyle = SENTINEL
-  probe.fillStyle = s
-  const out = probe.fillStyle as string
-  if (out === SENTINEL && s.toLowerCase() !== SENTINEL && s.toLowerCase() !== "rgb(1, 2, 3)")
-    throw new DefeatError(`Invalid colour "${input}"`)
+  // an invalid colour leaves fillStyle unchanged: try from two different starting colours, so a colour
+  // that happens to equal one of them (in any spelling: rgb(1,2,3), #010203ff) is still accepted
+  const parsed = (start: string) => {
+    probe.fillStyle = start
+    probe.fillStyle = s
+    return probe.fillStyle as string
+  }
+  const out = parsed(SENTINEL)
+  if (out === SENTINEL && parsed(OTHER) === OTHER) throw new DefeatError(`Invalid colour "${input}"`)
   return out
 }
 

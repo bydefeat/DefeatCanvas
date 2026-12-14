@@ -525,3 +525,55 @@ describe("builders", () => {
     ).toBe("#00ff00|#484b4e")
   })
 })
+
+describe("review fixes", () => {
+  // GIF89a, 1x1 screen, no global table, one image descriptor with the given size and LZW minimum code size
+  const tinyGif = (w: number, h: number, minSize: number) =>
+    new Uint8Array([
+      ...[0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
+      1,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0x2c,
+      0,
+      0,
+      0,
+      0,
+      w & 255,
+      w >> 8,
+      h & 255,
+      h >> 8,
+      0,
+      minSize,
+      1,
+      0,
+      0,
+      0x3b,
+    ])
+
+  test("a GIF with an absurd LZW code size or an oversized frame is rejected quickly", () => {
+    const start = performance.now()
+    expect(() => decodeGif(tinyGif(1, 1, 30))).toThrow(/code size/)
+    expect(() => decodeGif(tinyGif(65535, 16384, 2))).toThrow(/larger than the image/)
+    expect(performance.now() - start).toBeLessThan(500)
+  })
+
+  test("colours that equal the parser's sentinel in another spelling are valid", () => {
+    expect(isColor("rgb(1,2,3)")).toBe(true)
+    expect(isColor("#010203ff")).toBe(true)
+    expect(isColor("#040506")).toBe(true)
+    expect(isColor("nope")).toBe(false)
+  })
+
+  test("$getPixels cannot read a region larger than the canvas", async () => {
+    const { exec } = setup()
+    await expect(Promise.resolve().then(() => exec("$createCanvas[c;4;4]$getPixels[0;0;20000;20000]"))).rejects.toThrow(
+      /within the canvas size/,
+    )
+    expect(await exec("$createCanvas[c;2;1;#ff0000]$getPixels[0;0;2;1]")).toBe('["#ff0000ff","#ff0000ff"]')
+  })
+})

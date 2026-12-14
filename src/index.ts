@@ -740,7 +740,12 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       run: (ctx, ...n) => f(cur(ctx).ctx, ...(n as number[])),
     })
   const px = (v: string) => (/^-?[\d.]+$/.test(v) ? `${v}px` : v)
-  const pixels = (b: Board, x: number, y: number, w: number, h: number) => b.ctx.getImageData(x, y, w, h).data
+  const pixels = (b: Board, x: number, y: number, w: number, h: number) => {
+    // a region larger than the canvas only adds transparent pixels, and lets one call allocate gigabytes
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w * h > b.canvas.width * b.canvas.height)
+      throw new DefeatError(`Pixel region must be whole numbers within the canvas size, got ${w}x${h}`)
+    return b.ctx.getImageData(x, y, w, h).data
+  }
   const hex = (d: Uint8ClampedArray, i: number, alpha?: boolean) =>
     `#${[d[i], d[i + 1], d[i + 2], ...(alpha ? [d[i + 3]] : [])].map((n) => (n as number).toString(16).padStart(2, "0")).join("")}`
   const output = (b: Board, file: string | undefined, quality?: number, force?: Format) => {
