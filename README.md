@@ -14,7 +14,7 @@ The official image extension for [DefeatScript](https://github.com/bydefeat/Defe
 ## Install
 
 ```sh
-bun add @bydefeat/defeat.canvas
+bun add @bydefeat/defeatscript @bydefeat/defeat.canvas
 ```
 
 ## Quick start

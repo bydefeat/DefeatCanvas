@@ -1,6 +1,6 @@
 {
   "name": "@bydefeat/defeat.canvas",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Official image and canvas extension for DefeatScript: cards, text layout, images, GIFs.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -27,12 +27,15 @@
     "smoke": "node test/smoke.mjs"
   },
   "dependencies": {
-    "@bydefeat/defeatscript": "file:../DefeatScript",
     "@napi-rs/canvas": "^1.2.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
+    "@bydefeat/defeatscript": "file:../DefeatScript",
     "@types/bun": "^1.4.5",
     "typescript": "^7.0.2"
+  },
+  "peerDependencies": {
+    "@bydefeat/defeatscript": "^1.0.0"
   }
 }
