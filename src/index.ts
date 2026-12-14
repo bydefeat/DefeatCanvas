@@ -133,6 +133,59 @@ const EMOJI_RETRY = 60_000
  */
 const SVG_REFUSED = /<(?:[\w.-]+:)?use[\s/>]|<!ENTITY/i
 /**
+ * Who registered each font family with $registerFont (lower case), across every engine of the process:
+ * fonts are process-wide, so a family one bot's guild registered is hidden from the guilds of another.
+ */
+const fontOwners = new Map<string, string>()
+
+/** A family name as fonts are matched: case and runs of whitespace do not count. */
+const familyKey = (family: string) => family.replace(/\s+/g, " ").trim().toLowerCase()
+
+/**
+ * The families of a font string as Skia reads it back (fontOf): "bold 30px \"A B\", serif" gives A B and
+ * serif. Skia has already resolved escapes, comments and spacing, and quotes every name with a space in it.
+ */
+const parsedFamilies = new Map<string, string[]>()
+const cssFamilies = (font: string): string[] => {
+  const cached = parsedFamilies.get(font)
+  if (cached) return cached
+  const list = /^[^"',]*?[\d.]+px\s+([\s\S]*)$/.exec(font)?.[1] ?? font
+  const out: string[] = []
+  for (const m of list.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,]+))\s*(?:,|$)/g)) {
+    const name = m[1] ?? m[2] ?? m[3] ?? ""
+    if (name.trim()) out.push(name.replace(/\\(.)/g, "$1").trim())
+  }
+  // measure asks for every word of a text box
+  if (parsedFamilies.size > 10_000) parsedFamilies.clear()
+  parsedFamilies.set(font, out)
+  return out
+}
+
+/**
+ * The text of an SVG that draws text, as its CSS reads it: CDATA markers dropped, character references and
+ * CSS escapes decoded, comments made spaces, lower case and single spaces. A family named anywhere in it
+ * (font-family, font, a <style> rule) can be found as a whole word; undefined for an SVG without text.
+ */
+const svgFontText = (svg: string): string | undefined => {
+  if (!/<(?:[\w.-]+:)?(?:text|tspan|textpath)[\s/>]/i.test(svg)) return undefined
+  const named: { [k: string]: string } = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }
+  const char = (code: number) => (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ")
+  return svg
+    .replace(/<!\[CDATA\[|\]\]>/g, "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi, (_, hex, dec, name) =>
+      name ? (named[name.toLowerCase()] ?? " ") : char(hex ? Number.parseInt(hex, 16) : Number(dec)),
+    )
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\\([0-9a-f]{1,6})\s?|\\([\s\S])/gi, (_, hex, c) => (hex ? char(Number.parseInt(hex, 16)) : c))
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+}
+
+/** SVG images that draw text, with their svgFontText: checked again on each load, cached or not. */
+const svgText = new WeakMap<object, string>()
+
+/**
  * Generic CSS families and common system fonts: registering a font under one would change the text of every
  * script that uses it (installed families are refused too, see fontAllowed).
  */
@@ -512,6 +565,7 @@ export class CanvasEngine {
   measure = (text: string, font: string): number => {
     const eff = this.fontOf(font)
     if (eff === undefined) throw new DefeatError(`Invalid font "${font}"`)
+    this.fontUsable(eff)
     const key = `${eff}\n${text}`
     let w = this.widths.get(key)
     if (w === undefined) {
@@ -529,12 +583,19 @@ export class CanvasEngine {
   decode(bytes: Uint8Array, label: string): Image {
     const info = probeSize(bytes)
     if (!info) throw new DefeatError(`${label} is not a supported image (png, jpeg, gif, webp, avif, svg)`)
+    // a raster image is decoded only once its header gives its size
+    if (info.type !== "svg" && (!info.width || !info.height))
+      throw new DefeatError(`${label}: the size of this ${info.type} image cannot be read from its header`)
     if (info.width * info.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${info.width}x${info.height})`)
     if (info.type === "svg" && SVG_REFUSED.test(Buffer.from(bytes).toString("utf8")))
       throw new DefeatError(`${label}: SVG with <use> elements or entity declarations is not supported`)
     const img = new Image()
     img.src = Buffer.from(bytes)
+    if (info.type === "svg") {
+      const text = svgFontText(Buffer.from(bytes).toString("utf8"))
+      if (text) svgText.set(img, text)
+    }
     if (!img.width || !img.height) throw new DefeatError(`${label} could not be decoded`)
     if (img.width * img.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${img.width}x${img.height})`)
@@ -544,9 +605,11 @@ export class CanvasEngine {
       createCanvas(1, 1).getContext("2d").drawImage(img, 0, 0, 1, 1)
       const w = img.naturalWidth
       const h = img.naturalHeight
-      // (an EXIF orientation may swap the sides)
-      const same = (w === info.width && h === info.height) || (w === info.height && h === info.width)
-      if (!w || !h || (info.width && !same) || w * h > this.options.maxImagePixels)
+      // (an EXIF orientation, or an AVIF rotation, may swap the sides); the size of an AVIF is the largest
+      // of its images (a thumbnail, an alpha plane, tiles), so the one decoded must only fit in it
+      const fits = (x: number, y: number) =>
+        info.type === "avif" ? x <= info.width && y <= info.height : x === info.width && y === info.height
+      if (!w || !h || !(fits(w, h) || fits(h, w)) || w * h > this.options.maxImagePixels)
         throw new DefeatError(`${label} could not be decoded as the ${info.type} its header describes`)
     }
     return img
@@ -582,11 +645,26 @@ export class CanvasEngine {
     for (const f of list(json?.fonts?.list))
       if (typeof f?.fPath === "string" && f.fPath)
         throw new DefeatError("Lottie fonts cannot be loaded from a path, register them with $registerFont")
+    // the fonts it lists (fFamily, fName) and its text layers name (f): another guild's are refused
+    if (currentTenant()) {
+      const walk = (v: unknown): void => {
+        if (Array.isArray(v)) for (const x of v) walk(x)
+        else if (v && typeof v === "object")
+          for (const [k, x] of Object.entries(v)) {
+            if (typeof x === "string" && (k === "fFamily" || k === "fName" || k === "f")) this.familyAllowed(x)
+            else walk(x)
+          }
+      }
+      walk(json)
+    }
     return LottieAnimation.loadFromData(Buffer.from(bytes))
   }
 
-  /** Who registers a font now: the run's guild (or DM) under a sandbox, else the bot. */
-  fontOwner(): string {
+  /**
+   * Who acts now: the run's guild (or DM) under a sandbox, else the bot. Fonts and cached images are
+   * recorded under it, so under a sandbox a guild sees and drops only its own.
+   */
+  owner(): string {
     const tenant = currentTenant()
     return tenant ? `tenant:${tenantKey(tenant)}` : "bot"
   }
@@ -596,7 +674,7 @@ export class CanvasEngine {
    * text of every other script and guild), only add new ones, at most maxFonts per engine. A family it
    * registered itself it may register again; under a sandbox, a family is its guild's.
    */
-  fontAllowed(family: string, owner = this.fontOwner()): void {
+  fontAllowed(family: string, owner = this.owner()): void {
     const name = family.trim().toLowerCase()
     if (!name) throw new DefeatError("A font needs a family name")
     if (this.registered >= this.options.maxFonts)
@@ -618,7 +696,7 @@ export class CanvasEngine {
    * otherwise change their text. Such a font is removed again and refused.
    */
   registerFont(bytes: Uint8Array, family: string): void {
-    const owner = this.fontOwner()
+    const owner = this.owner()
     this.fontAllowed(family, owner)
     const before = new Map(GlobalFonts.families.map((f) => [f.family.toLowerCase(), f.styles.length]))
     const key = GlobalFonts.register(Buffer.from(bytes), family)
@@ -636,8 +714,48 @@ export class CanvasEngine {
       }
       added.push(name)
     }
-    for (const name of [family.trim().toLowerCase(), ...added]) this.fonts.set(name, owner)
+    for (const name of [family.trim().toLowerCase(), ...added]) {
+      this.fonts.set(name, owner)
+      fontOwners.set(familyKey(name), owner)
+    }
     this.registered++
+  }
+
+  /**
+   * Whether the current run may see a font family: under a sandbox, families another guild registered (with
+   * any engine of the process) are hidden; the system's, the bot's and the guild's own are shown.
+   */
+  fontVisible(family: string): boolean {
+    if (!currentTenant()) return true
+    const by = fontOwners.get(familyKey(family))
+    return by === undefined || by === "bot" || by === this.owner()
+  }
+
+  /** Refuses a family the current run may not see (fontVisible): another guild's font is not drawn with. */
+  familyAllowed(family: string): void {
+    if (!this.fontVisible(family)) throw new DefeatError(`Font family "${family}" is not available here`)
+  }
+
+  /**
+   * Refuses a CSS font string naming a family the current run may not see, wherever a script's font reaches
+   * Skia ($font, $drawText, $measureText, $textBox and the cards, measure). Outside a sandbox: nothing.
+   */
+  fontUsable(font: string): void {
+    if (!currentTenant()) return
+    const eff = this.fontOf(font)
+    // a font Skia ignores selects no family
+    if (eff !== undefined) for (const f of cssFamilies(eff)) this.familyAllowed(f)
+  }
+
+  /** Refuses an SVG that names, anywhere in its text, a family the current run may not see. */
+  svgFontsUsable(img: object): void {
+    const text = currentTenant() && svgText.get(img)
+    if (!text) return
+    for (const name of fontOwners.keys()) {
+      if (this.fontVisible(name)) continue
+      const word = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      if (new RegExp(`(?<![\\p{L}\\p{N}_-])${word}(?![\\p{L}\\p{N}_-])`, "u").test(text)) this.familyAllowed(name)
+    }
   }
 
   user(
@@ -753,9 +871,13 @@ export class CanvasEngine {
   gif(ctx: Ctx, src: string): MaybePromise<DecodedGif> {
     const key = this.run(ctx).aliases.get(src) ?? src
     const cached = this.cacheKey(ctx, key)
+    const owner = this.owner()
     const hit = this.gifs.get(cached)
-    if (hit) return hit
-    return this.once(`gif:${cached}`, () =>
+    if (hit) {
+      this.gifs.own(cached, owner)
+      return hit
+    }
+    const loaded = this.once(`gif:${cached}`, () =>
       then(this.bytes(ctx, key), (b) => {
         const info = probeSize(b)
         if (info?.type !== "gif") throw new DefeatError(`${key.slice(0, 80)} is not a GIF`)
@@ -766,6 +888,11 @@ export class CanvasEngine {
         return g
       }),
     )
+    // every run that waited on the load holds the entry, not only the one that started it
+    return then(loaded, (g) => {
+      this.gifs.own(cached, owner)
+      return g
+    })
   }
 
   load(ctx: Ctx, input: string): MaybePromise<Drawable> {
@@ -785,16 +912,27 @@ export class CanvasEngine {
         return c
       })
     const key = this.cacheKey(ctx, src)
+    const owner = this.owner()
     const hit = this.images.get(key)
-    if (hit) return hit
-    return this.once(key, () =>
+    if (hit) {
+      this.svgFontsUsable(hit)
+      this.images.own(key, owner)
+      return hit
+    }
+    const loaded = this.once(key, () =>
       then(this.bytes(ctx, src), (b) => {
         const img = this.decode(b, src.length > 80 ? `${src.slice(0, 80)}...` : src)
         // the source counts too: an SVG is kept as its text, which can be far larger than its pixels
-        this.images.set(key, img, Math.max(img.width * img.height * 4, b.length) + key.length)
+        const size = Math.max(img.width * img.height * 4, b.length) + key.length + (svgText.get(img)?.length ?? 0)
+        this.images.set(key, img, size)
         return img
       }),
     )
+    return then(loaded, (img) => {
+      this.svgFontsUsable(img)
+      this.images.own(key, owner)
+      return img
+    })
   }
 
   style(ctx: Ctx, b: Board, input: string | undefined, box?: Box): MaybePromise<Style | undefined> {
@@ -999,6 +1137,7 @@ export class CanvasEngine {
     // every size the layout tries makes the same font string around it: a font Skia would ignore is an error
     if (this.fontOf(fontString(size, family, false, false, o.weight)) === undefined)
       throw new DefeatError(`${fn}: invalid font "${o.weight ? `${o.weight} ` : ""}${family}"`)
+    this.fontUsable(fontString(size, family, false, false, o.weight))
     const spans = parseRich(text, isColor, this.options.emoji, this.options.cdn)
     const l = layout(spans, {
       size,
@@ -1670,7 +1809,11 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       run: (ctx, font) => {
         const c = cur(ctx).ctx
         const before = c.font
-        c.font = /^\s*-?[\d.]+\s*$/.test(font) ? `${font}px ${/px\s+(.+)$/.exec(before)?.[1] ?? "sans-serif"}` : font
+        const next = /^\s*-?[\d.]+\s*$/.test(font)
+          ? `${font}px ${/px\s+(.+)$/.exec(before)?.[1] ?? "sans-serif"}`
+          : font
+        e.fontUsable(next)
+        c.font = next
         if (c.font === before && font.trim() !== before) {
           const probe = createCanvas(1, 1).getContext("2d")
           probe.font = font
@@ -1708,7 +1851,10 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         textLimit("$drawText", text)
         const b = cur(ctx)
         const c = b.ctx
-        if (font) c.font = font
+        if (font) {
+          e.fontUsable(font)
+          c.font = font
+        }
         const w = c.measureText(text).width
         const box = {
           x: c.textAlign === "center" ? x - w / 2 : c.textAlign === "right" || c.textAlign === "end" ? x - w : x,
@@ -1755,7 +1901,10 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         const run = e.run(ctx)
         const c = run.current?.ctx ?? createCanvas(1, 1).getContext("2d")
         const before = c.font
-        if (font) c.font = font
+        if (font) {
+          e.fontUsable(font)
+          c.font = font
+        }
         const m = c.measureText(text)
         c.font = before
         return m[(prop ?? "width") as "width"]
@@ -1813,9 +1962,13 @@ export function functions(e: CanvasEngine): FunctionDef[] {
     }),
     defineFunction({
       name: "$fontFamilies",
-      run: () => [...new Set(GlobalFonts.families.map((f) => f.family))].sort(),
+      run: () => [...new Set(GlobalFonts.families.map((f) => f.family))].filter((f) => e.fontVisible(f)).sort(),
     }),
-    defineFunction({ name: "$fontExists", args: [arg.string()], run: (_ctx, name) => GlobalFonts.has(name) }),
+    defineFunction({
+      name: "$fontExists",
+      args: [arg.string()],
+      run: (_ctx, name) => GlobalFonts.has(name) && e.fontVisible(name),
+    }),
 
     defineFunction({
       name: "$drawImage",
@@ -1864,6 +2017,11 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       run: (ctx, src) => {
         const key = e.cacheKey(ctx, e.run(ctx).aliases.get(src) ?? src)
         e.run(ctx).aliases.delete(src)
+        // under a sandbox the caches are shared by every guild: a guild drops only its own hold on an entry
+        if (currentTenant()) {
+          e.gifs.disown(key, e.owner())
+          return e.images.disown(key, e.owner())
+        }
         e.gifs.delete(key)
         return e.images.delete(key)
       },
@@ -1872,6 +2030,11 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       defineFunction({
         name: "$clearImageCache",
         run: () => {
+          if (currentTenant()) {
+            e.images.disownAll(e.owner())
+            e.gifs.disownAll(e.owner())
+            return
+          }
           e.images.clear()
           e.gifs.clear()
         },
