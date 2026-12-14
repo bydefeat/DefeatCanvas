@@ -4,7 +4,7 @@ The official image extension for [DefeatScript](https://github.com/bydefeat/Defe
 
 - One-call cards: `$rankCard`, `$welcomeCard`, `$profileCard`, plus `$progressBar`, `$avatarCircle` and `$textBox`.
 - A current canvas: after `$createCanvas` every drawing call targets it, so you never repeat the canvas name.
-- `$textBox` wraps, aligns, limits lines with an ellipsis, shrinks text to fit, and renders `**bold**`, `*italic*`, `<#hex>colour</>`, Discord custom emoji and coloured Unicode emoji.
+- `$textBox` wraps, aligns, limits lines with an ellipsis, shrinks text to fit, and renders `**bold**`, `*italic*`, `<#hex>colour</>` (a colour name, `#hex` or `rgb(...)`-style function; numbers such as `<100>` stay text), Discord custom emoji and coloured Unicode emoji. `\` escapes markup; user names, levels and ranks in the cards are drawn as written.
 - Images from URLs, data URIs, SVG text, other canvases, GIF frames, local assets or a Discord user ID (draws their avatar). Fetched once, cached (LRU by bytes with TTL), with timeouts, size limits and decompression-bomb checks. Downloads follow DefeatScript's network policy: private and local addresses (localhost, LAN, cloud metadata) are refused unless the client sets `allowPrivateNetwork`, and every redirect is checked again. URLs under the `cdn` and `emoji` you configure are trusted, so a self-hosted mirror on a private address works. An image cached by a client that allows private addresses is never served to one that does not. The client's `maxBytes` caps downloads too.
 - CSS colours everywhere (names, hex, `rgb()`, `hsl()`, Discord colour ints) and CSS gradients sized to the shape you draw.
 - PNG, JPEG, WebP, AVIF and animated GIF output, picked from the file name. Attaching is `$attachCanvas[card.webp]`.
@@ -62,9 +62,12 @@ $attachCanvas[card.png]
 | `maxImageBytes` | 10 MB | Largest download, data URI or file read. |
 | `maxImagePixels` | 4096×4096 | Larger images are rejected from their header before decoding. |
 | `fetchTimeout` | `10000` | Milliseconds per download. |
-| `cacheBytes` | 256 MB | Decoded image cache size (RGBA bytes). |
+| `cacheBytes` | 256 MB | Image cache size: each image counts its decoded RGBA bytes or its source size, whichever is larger. |
 | `cacheTTL` | 10 min | How long a cached image is reused. |
 | `keep` | `32` | Canvases kept across runs with `$keepCanvas` (oldest dropped first). |
+| `keepBytes` | 256 MB | Total size (pixels and GIF frames) of kept canvases; the oldest are dropped first. |
+| `maxRunBytes` | 512 MB | Total size of the canvases and GIF frames one run may hold; creating, resizing or adding a frame past it is an error. |
+| `maxFonts` | `64` | Fonts one engine may register with `$registerFont` (fonts stay loaded for the whole process). |
 | `assets` | none | Folder that local image/font paths may read from. Without it local paths need `allowUnsafe`. |
 | `emoji` | Twemoji on jsDelivr | URL template with `{code}` for Unicode emoji in `$textBox`; `false` draws them with fonts. |
 | `cdn` | `https://cdn.discordapp.com` | Where avatars and custom emoji come from. |
@@ -79,7 +82,7 @@ $attachCanvas[card.png]
 
 **Image sources.** `https://...`, `data:image/...`, `<svg ...>`, a user ID (avatar), `canvas:name`, `frame:N:source` (frame N of a GIF), a name given with `$loadImage[source;name]`, or a path inside `assets`. In DefeatScript source write `;` inside a data URI as `\;` (values from variables need no escaping).
 
-**Angles** are in degrees. **Opacity** accepts `0.5` or `50`.
+**Angles** are in degrees. **Opacity** accepts `0.5` or `50` (values from 1 up to 2 mean fully opaque).
 
 **Named options.** `$textBox` and the cards take `key=value` arguments in any order. Unknown keys are an error.
 
@@ -129,8 +132,8 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$font[bold 24px Inter]` (or just a size) `$textAlign` `$textBaseline` `$letterSpacing` `$wordSpacing` `$fontVariantCaps` | |
 | `$drawText[text;x;y;style?;font?;maxWidth?;fill\|stroke?;lineWidth?]` | fast single line |
 | `$measureText[text;font?;property?]` | width or any TextMetrics field |
-| `$textBox[text;x;y;width;options...]` | `height` `font` (family, list for fallbacks) `size` `weight` `color` `align=left\|center\|right` `valign=top\|middle\|bottom` `lineHeight` `maxLines` `ellipsis` `minSize` `fit=true` |
-| `$registerFont[source;family]` `$fontFamilies` `$fontExists[family]` | source is a URL, data URI or asset path |
+| `$textBox[text;x;y;width;options...]` | text up to 20,000 characters (also for `$drawText` and `$measureText`); `height` `font` (family, list for fallbacks) `size` `weight` `color` `align=left\|center\|right` `valign=top\|middle\|bottom` `lineHeight` `maxLines` `ellipsis` `minSize` `fit=true` |
+| `$registerFont[source;family]` `$fontFamilies` `$fontExists[family]` | source is a URL, data URI or asset path; fonts are shared by the whole process, so `family` must be a new name (generic, installed and common system families such as `sans-serif` or `Arial` are refused) |
 
 ### Images, pixels, colours
 
@@ -141,15 +144,15 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$loadImage[source;name?]` (`$preloadImage`) `$imageSize[source;width\|height?]` `$deleteImage[source]` `$clearImageCache` (`$clearCanvasCache`) | |
 | `$avatarCircle[source;x;y;size;border?;borderColor?;circle\|rounded\|square?]` | |
 | `$progressBar[x;y;w;h;value;max?;color?;background?;radius?;horizontal\|vertical?]` | `background=none` to skip |
-| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | |
-| `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | |
+| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | images must be embedded as data URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references are refused |
+| `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | `$getPixels` returns at most 1,000,000 items (`rgba` is 4 per pixel) |
 | `$parseColor[colour;hex\|hexa\|rgb\|rgba\|hsl\|int\|array?]` (`$convertColor`) `$isColor` `$hexToRgb` `$hexToRgba` `$rgbToHex` `$rgbaToHex` | |
 
 ### GIF
 
 | Function | |
 | --- | --- |
-| `$addFrame[delay?;canvas?]` | snapshot the canvas as a frame (ms) |
+| `$addFrame[delay?;canvas?]` | snapshot the canvas as a frame (ms); the GIF has the size of the first frame, so after `$resizeCanvas` or `$trimCanvas` call `$clearFrames` before adding frames of the new size |
 | `$deleteFrame[index?]` `$clearFrames` `$frameCount` `$gifLoops[n]` (`$setEncoderLoops`, 0 = forever) | |
 | `$attachGif[file?;canvas?]` | also `$attachCanvas[x.gif]` |
 | `$gifInfo[source;width\|height\|frames\|loops\|duration?]` `$gifFrameDelay[source;index]` | decoded with a built-in decoder |
@@ -167,7 +170,7 @@ $attachGif[avatar.gif]
 
 | Function | |
 | --- | --- |
-| `$layout[row\|column;area;gap;name=size...]` | `area` is `x y w h`, a box name, or empty for the canvas; sizes are px, `%`, `Nfr` or nothing (`1fr`) |
+| `$layout[row\|column;area;gap;name=size...]` | `area` is `x y w h`, a box name, or empty for the canvas; sizes are px, `%`, `Nfr` (`0fr` is zero) or nothing (`1fr`) |
 | `$box[name;x\|y\|width\|height\|centerX\|centerY\|right\|bottom?]` | |
 
 ```

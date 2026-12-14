@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
@@ -9,6 +9,7 @@ import {
   decodeGif,
   defeatCanvas,
   emojiCode,
+  escapeRich,
   flex,
   formatColor,
   isColor,
@@ -618,5 +619,172 @@ describe("review fixes", () => {
       /within the canvas size/,
     )
     expect(await exec("$createCanvas[c;2;1;#ff0000]$getPixels[0;0;2;1]")).toBe('["#ff0000ff","#ff0000ff"]')
+  })
+})
+
+describe("limits and markup", () => {
+  const b64 = (b: Uint8Array | string) => Buffer.from(b).toString("base64")
+  const bigPng = () => {
+    const b = png(2, 2)
+    new DataView(b.buffer, b.byteOffset).setUint32(16, 12_000)
+    new DataView(b.buffer, b.byteOffset).setUint32(20, 12_000)
+    return b
+  }
+  const lottie = (assets: unknown[]) =>
+    `data:application/json\\;base64,${b64(JSON.stringify({ v: "5.7.0", fr: 30, ip: 0, op: 30, w: 64, h: 32, layers: [], assets }))}`
+
+  test("Lottie image assets are checked before Skia decodes them", () => {
+    const { exec } = setup()
+    const asset = (p: string) => ({ id: "i", w: 2, h: 2, u: "", p, e: 1 })
+    expect(exec(`$lottieInfo[${lottie([asset(`data:image/png;base64,${b64(png(2, 2))}`)])};width]`)).toBe("64")
+    expect(() => exec(`$lottieInfo[${lottie([asset(`data:image/png;base64,${b64(bigPng())}`)])};width]`)).toThrow(
+      /too large \(12000x12000\)/,
+    )
+    expect(() => exec(`$lottieInfo[${lottie([asset("secret.png")])};width]`)).toThrow(/external file/)
+    expect(() =>
+      exec(`$createCanvas[a;10;10]$drawLottie[${lottie([asset("data:text/plain;base64,aGk=")])};0]`),
+    ).toThrow(/not a supported image/)
+  })
+
+  test("a run's canvases and frames share a byte budget; kept canvases are capped by bytes", () => {
+    const { exec } = setup({ maxRunBytes: 1000, keepBytes: 500 })
+    expect(exec("$createCanvas[a;10;10]$createCanvas[a;10;10]$createCanvas[b;10;10]$canvasExists[b]")).toBe("true")
+    expect(() => exec("$createCanvas[a;10;10]$createCanvas[b;10;10]$createCanvas[c;10;10]")).toThrow(/limit/)
+    expect(() => exec("$createCanvas[a;10;10]$addFrame$addFrame")).toThrow(/limit/)
+    expect(() => exec("$createCanvas[a;10;10]$resizeCanvas[20;20]")).toThrow(/limit/)
+    exec("$createCanvas[k1;10;10]$keepCanvas")
+    exec("$createCanvas[k2;10;10]$keepCanvas")
+    expect(exec("$canvasExists[k1]-$canvasExists[k2]")).toBe("false-true")
+    expect(() => exec("$createCanvas[k3;12;12]$keepCanvas")).toThrow(/too large to keep/)
+  })
+
+  test("$getPixels respects the array item cap", () => {
+    const { exec } = setup()
+    expect(() => exec("$createCanvas[a;1001;1000]$getPixels[0;0;1001;1000]")).toThrow(/limit is 1000000/)
+    expect(() => exec("$createCanvas[a;501;500]$getPixels[0;0;501;500;rgba]")).toThrow(/limit is 1000000/)
+    expect(String(exec("$createCanvas[a;500;500]$getPixels[0;0;500;500;rgba]")).length).toBeGreaterThan(0)
+  })
+
+  test("$registerFont cannot replace generic, system or other engines' families, and is capped", async () => {
+    const { exec } = setup()
+    for (const family of ["sans-serif", "Serif", "monospace", "Arial", "Liberation Sans"])
+      if (family !== "Liberation Sans" || existsSync("/usr/share/fonts"))
+        expect(() => exec(`$registerFont[data:font/ttf\\;base64,AAAA;${family}]`)).toThrow(/already exists/)
+    expect(() => setup({ maxFonts: 0 }).exec("$registerFont[data:font/ttf\\;base64,AAAA;Fresh Family]")).toThrow(
+      /At most 0 fonts/,
+    )
+    const file = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    if (!existsSync(file)) return
+    const own = setup({ assets: "/usr/share/fonts/truetype/dejavu", maxFonts: 2 })
+    await own.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")
+    await own.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")
+    expect(() => own.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")).toThrow(/At most 2 fonts/)
+    const other = setup({ assets: "/usr/share/fonts/truetype/dejavu" })
+    expect(() => other.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")).toThrow(/already exists/)
+  })
+
+  test("the image cache counts source bytes and keys long sources by hash", () => {
+    const { exec, ext } = setup()
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--${"x".repeat(100_000)}--></svg>`
+    exec(`$loadImage[${svg}]`)
+    expect(ext.engine.images.count).toBe(1)
+    expect(ext.engine.images.size).toBeGreaterThan(100_000)
+    expect(ext.engine.images.size).toBeLessThan(101_000)
+    const ctx = { env: { net: {} } } as never
+    expect(ext.engine.cacheKey(ctx, svg)).toMatch(/^sha256:[0-9a-f]{64}$/)
+    expect(ext.engine.cacheKey(ctx, "https://x/y.png")).toBe("https://x/y.png")
+  })
+
+  test("maxLines below one or fractional keeps one line", () => {
+    const measure = (t: string) => t.length * 10
+    for (const maxLines of [0, -2, 1.5, 0.5]) {
+      const l = layout([{ text: "aaa bbb ccc" }], { size: 10, family: "x", maxWidth: 40, measure, maxLines })
+      expect(l.lines.length).toBe(1)
+      expect(l.truncated).toBe(true)
+    }
+    expect(() => setup().exec("$createCanvas[a;40;40]$textBox[aaa bbb ccc;0;0;20;maxLines=0]")).not.toThrow()
+  })
+
+  test("long words break with few measurements; text length is capped", () => {
+    let calls = 0
+    const measure = (t: string) => {
+      calls++
+      return t.length * 10
+    }
+    const word = "abcdefghij".repeat(2000)
+    const l = layout([{ text: word }], { size: 10, family: "x", maxWidth: 10_000, measure })
+    expect(l.lines.length).toBe(20)
+    expect(l.lines.map((line) => line.map((p) => p.text).join("")).join("")).toBe(word)
+    expect(l.widths.every((w) => w <= 10_000)).toBe(true)
+    expect(calls).toBeLessThan(1000)
+    const astral = layout([{ text: "😀😀😀" }], { size: 10, family: "x", maxWidth: 20, measure })
+    expect(astral.lines.map((line) => line[0]?.text)).toEqual(["😀", "😀", "😀"])
+    const { exec } = setup()
+    const long = "x".repeat(20_001)
+    for (const call of [`$textBox[${long};0;0;10;size=10]`, `$drawText[${long};0;0]`, `$measureText[${long}]`])
+      expect(() => exec(`$createCanvas[a;10;10]${call}`)).toThrow(/limit is 20000/)
+    const start = performance.now()
+    exec(`$createCanvas[a;200;200]$textBox[${"x".repeat(20_000)};0;0;200;size=10]`)
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+
+  test("user names, level and rank are not markup", async () => {
+    const name = "a*b**c<#f00>d</>\\e"
+    expect(parseRich(`**${escapeRich(name)}**`, isColor)).toEqual([{ text: name, bold: true, italic: false }])
+    const { exec } = setup()
+    await exec("$rankCard[avatar=;username=*<red>x;level=**2;rank=<#fff>1]$attachCanvas")
+  })
+
+  test("the keycap asterisk is an emoji and numbers are not colour tags", () => {
+    expect(parseRich("*️⃣ a", isColor).map((s) => [s.text, !!s.italic])).toEqual([["*️⃣ a", false]])
+    expect(parseRich("*️⃣", isColor, "e/{code}")[0]?.emoji).toBe("e/2a-20e3")
+    expect(parseRich("<100> <ff0000> <0xff0000>", isColor)[0]?.text).toBe("<100> <ff0000> <0xff0000>")
+    expect(parseRich("<red>a</><rgb(0,0,255)>b</><#0f0>c</>", isColor).map((s) => s.color)).toEqual([
+      "red",
+      "rgb(0,0,255)",
+      "#0f0",
+    ])
+  })
+
+  test("GIF frames keep their size after $resizeCanvas and $trimCanvas", () => {
+    const { exec, files } = setup()
+    exec("$createCanvas[g;4;4;red]$addFrame$addFrame$resizeCanvas[2;2]$attachGif")
+    const g = decodeGif(files()[0]?.data as Uint8Array)
+    expect([g.width, g.height, g.frames.length]).toEqual([4, 4, 2])
+    exec("$createCanvas[g;4;4]$drawRect[1;1;1;1;red]$addFrame$trimCanvas$attachGif")
+    expect(decodeGif(files()[0]?.data as Uint8Array).width).toBe(4)
+    expect(() => exec("$createCanvas[g;4;4]$addFrame$resizeCanvas[2;2]$addFrame")).toThrow(/same size/)
+    expect(exec("$createCanvas[g;4;4]$addFrame$resizeCanvas[2;2]$clearFrames$addFrame$frameCount")).toBe("1")
+  })
+
+  test("$setPixels needs positive whole sizes", () => {
+    const { exec } = setup()
+    expect(() => exec("$createCanvas[a;4;4]$setPixels[0;0;0.5;2;red]")).toThrow(/positive whole numbers/)
+    expect(() => exec("$createCanvas[a;4;4]$setPixels[0;0;0;0;]")).toThrow(/positive whole numbers/)
+  })
+
+  test("percent-encoded data URIs carry raw bytes", () => {
+    const bytes = png(3, 2)
+    const uri = `data:image/png,${[...bytes].map((n) => `%${n.toString(16).padStart(2, "0")}`).join("")}`
+    expect(setup().exec(`$imageSize[${uri}]`)).toBe('{"width":3,"height":2}')
+  })
+
+  test("$deleteImage finds images cached under the run's network policy", async () => {
+    const { exec, ext } = setup()
+    await exec(`$loadImage[${base}/red.png;r]`)
+    expect(ext.engine.images.count).toBe(1)
+    expect(await exec(`$loadImage[${base}/red.png;r]$deleteImage[r]`)).toBe("true")
+    expect(ext.engine.images.count).toBe(0)
+  })
+
+  test("0fr, opacity above 1 and negative radii", () => {
+    expect(flex(100, 0, ["0fr", "1fr"])).toEqual([0, 100])
+    expect(flex(100, 0, ["fr", "fr"])).toEqual([50, 50])
+    expect(() => flex(100, 0, ["-1fr"])).toThrow(/Invalid layout size/)
+    expect(px("$createCanvas[a;2;2;#000]$opacity[1.5]$drawRect[0;0;2;2;#fff]", [1, 1])).toBe("#ffffff")
+    expect(px("$createCanvas[a;2;2;#000]$opacity[50]$drawRect[0;0;2;2;#fff]", [1, 1])).toBe("#808080")
+    expect(px("$createCanvas[a;10;10]$drawRect[0;0;10;10;red;-5]", [0, 0])).toBe("#ff0000")
+    expect(px("$createCanvas[a;10;10]$drawRect[0;0;10;10;red;2 -1]", [9, 0])).toBe("#ff0000")
+    expect(px("$createCanvas[a;10;10]$progressBar[10;0;-10;5;50]", [0, 0])).toMatch(/^#/)
   })
 })

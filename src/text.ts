@@ -48,6 +48,16 @@ export const emojiCode = (emoji: string): string =>
     .filter((c) => c !== "fe0f" || emoji.includes("‍"))
     .join("-")
 
+/**
+ * Whether a tag can be a colour: a name, #hex or a function such as rgb(...). Discord colour numbers and
+ * bare hex are colours elsewhere, but as tags they would turn text like "<100>" into markup.
+ */
+const colorTag = (s: string): boolean =>
+  /^(#[0-9a-f]+|[a-z]+|[a-z-]+\(.*\))$/i.test(s) && !/^(0x)?[0-9a-f]{6}$/i.test(s)
+
+/** Escapes the characters parseRich treats as markup, for text that must be drawn as it is (user names). */
+export const escapeRich = (s: string): string => s.replace(/[\\*<]/g, "\\$&")
+
 export const parseRich = (
   input: string,
   isColor: (s: string) => boolean,
@@ -68,6 +78,17 @@ export const parseRich = (
     if (rest[0] === "\\" && rest.length > 1) {
       text += rest[1]
       i += 2
+      continue
+    }
+    // before "*": the keycap emoji *️⃣ starts with an asterisk that is not markup
+    EMOJI.lastIndex = i
+    const emoji = EMOJI.exec(input)
+    if (emoji && !/^[0-9#*]$/.test(emoji[0])) {
+      if (emojiURL) {
+        flush()
+        spans.push({ text: emoji[0], emoji: emojiURL.replace("{code}", emojiCode(emoji[0])) })
+      } else text += emoji[0]
+      i += emoji[0].length
       continue
     }
     if (rest.startsWith("**")) {
@@ -96,18 +117,10 @@ export const parseRich = (
       continue
     }
     const tag = /^<([^<>\s][^<>]*)>/.exec(rest)
-    if (tag?.[1] && isColor(tag[1])) {
+    if (tag?.[1] && colorTag(tag[1]) && isColor(tag[1])) {
       flush()
       colors.push(tag[1])
       i += tag[0].length
-      continue
-    }
-    EMOJI.lastIndex = i
-    const emoji = emojiURL ? EMOJI.exec(input) : null
-    if (emoji && emojiURL && !/^[0-9#*]$/.test(emoji[0])) {
-      flush()
-      spans.push({ text: emoji[0], emoji: emojiURL.replace("{code}", emojiCode(emoji[0])) })
-      i += emoji[0].length
       continue
     }
     const ch = String.fromCodePoint(input.codePointAt(i) ?? 0)
@@ -151,17 +164,36 @@ const widthOf = (line: Piece[]) => {
 
 const breakChars = (p: Piece, room: number, max: number, measure: Measure): Piece[] => {
   const out: Piece[] = []
-  let chunk = ""
+  // code unit offsets of the code points, so a chunk never splits a surrogate pair
+  const at: number[] = []
+  for (let i = 0; i < p.text.length; i += (p.text.codePointAt(i) ?? 0) > 0xffff ? 2 : 1) at.push(i)
+  at.push(p.text.length)
+  const n = at.length - 1
+  const slice = (a: number, b: number) => p.text.slice(at[a], at[b])
   let limit = room
-  for (const ch of p.text) {
-    if (chunk && measure(chunk + ch, p.font) > limit) {
-      out.push({ ...p, text: chunk, width: measure(chunk, p.font) })
-      chunk = ""
-      limit = max
+  for (let start = 0; start < n; limit = max) {
+    // the longest chunk that fits, at least one character: grow exponentially, then binary search, so a
+    // long word costs O(line length x log) measurements instead of one per character
+    const fits = (end: number) => measure(slice(start, end), p.font) <= limit
+    let good = start + 1
+    let bad = n + 1
+    for (let step = 1; good < n; step *= 2) {
+      const next = Math.min(n, good + step)
+      if (!fits(next)) {
+        bad = next
+        break
+      }
+      good = next
     }
-    chunk += ch
+    while (bad - good > 1) {
+      const mid = (good + bad) >> 1
+      if (fits(mid)) good = mid
+      else bad = mid
+    }
+    const text = slice(start, good)
+    out.push({ ...p, text, width: measure(text, p.font) })
+    start = good
   }
-  if (chunk) out.push({ ...p, text: chunk, width: measure(chunk, p.font) })
   return out
 }
 
@@ -229,7 +261,9 @@ const ellipsize = (line: Piece[], max: number, ellipsis: string, measure: Measur
 const attempt = (spans: Span[], o: LayoutOptions, size: number): Layout => {
   const lh = size * (o.lineHeight ?? 1.2)
   const byHeight = o.maxHeight ? Math.max(1, Math.floor((o.maxHeight + 0.001) / lh)) : Number.POSITIVE_INFINITY
-  const limit = Math.min(o.maxLines ?? Number.POSITIVE_INFINITY, byHeight)
+  // at least one whole line: 0, negative or fractional limits would leave no line to put the ellipsis on
+  const maxLines = o.maxLines === undefined ? Number.POSITIVE_INFINITY : Math.max(1, Math.floor(o.maxLines) || 1)
+  const limit = Math.min(maxLines, byHeight)
   const items = pieces(spans, o, size)
   const broken = items.some((p) => p !== "\n" && !p.space && !p.emoji && p.width > o.maxWidth)
   let lines = wrap(items, o.maxWidth, o.measure)
