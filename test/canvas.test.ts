@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
+import { Container, compile, DefeatClient, run, withTenant } from "@bydefeat/defeatscript"
 import { createCanvas, GifEncoder } from "@napi-rs/canvas"
 import {
   type CanvasOptions,
@@ -90,6 +90,28 @@ const setup = (options: CanvasOptions = {}, allowUnsafe = false) => {
     })
   }
   return { ext, client, exec, files: () => container.files }
+}
+
+/**
+ * Copies of DejaVu Sans (font.ttf) and DejaVu Sans Bold (bold.ttf) whose own family name is `family`
+ * (11 characters, as "DejaVu Sans"), in a new folder; undefined without the system fonts.
+ */
+const renamedFont = (family: string) => {
+  const files = { "font.ttf": "DejaVuSans.ttf", "bold.ttf": "DejaVuSans-Bold.ttf" }
+  const from = (f: string) => `/usr/share/fonts/truetype/dejavu/${f}`
+  if (!Object.values(files).every((f) => existsSync(from(f))) || family.length !== 11) return undefined
+  const dir = mkdtempSync(join(tmpdir(), "canvas-font-"))
+  dirs.push(dir)
+  for (const [name, file] of Object.entries(files)) {
+    const bytes = readFileSync(from(file))
+    for (const [a, b] of [
+      [Buffer.from("DejaVu Sans"), Buffer.from(family)],
+      [Buffer.from("DejaVu Sans", "utf16le").swap16(), Buffer.from(family, "utf16le").swap16()],
+    ] as const)
+      for (let i = bytes.indexOf(a); i >= 0; i = bytes.indexOf(a, i + 1)) b.copy(bytes, i)
+    writeFileSync(join(dir, name), bytes)
+  }
+  return dir
 }
 
 const px = (code: string, ...points: [number, number][]) => {
@@ -641,9 +663,9 @@ describe("limits and markup", () => {
       /too large \(12000x12000\)/,
     )
     expect(() => exec(`$lottieInfo[${lottie([asset("secret.png")])};width]`)).toThrow(/external file/)
-    expect(() =>
-      exec(`$createCanvas[a;10;10]$drawLottie[${lottie([asset("data:text/plain;base64,aGk=")])};0]`),
-    ).toThrow(/not a supported image/)
+    expect(() => exec(`$createCanvas[a;10;10]$drawLottie[${lottie([asset("data:image/png;base64,aGk=")])};0]`)).toThrow(
+      /not a supported image/,
+    )
   })
 
   test("a run's canvases and frames share a byte budget; kept canvases are capped by bytes", () => {
@@ -673,14 +695,14 @@ describe("limits and markup", () => {
     expect(() => setup({ maxFonts: 0 }).exec("$registerFont[data:font/ttf\\;base64,AAAA;Fresh Family]")).toThrow(
       /At most 0 fonts/,
     )
-    const file = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    if (!existsSync(file)) return
-    const own = setup({ assets: "/usr/share/fonts/truetype/dejavu", maxFonts: 2 })
-    await own.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")
-    await own.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")
-    expect(() => own.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")).toThrow(/At most 2 fonts/)
-    const other = setup({ assets: "/usr/share/fonts/truetype/dejavu" })
-    expect(() => other.exec("$registerFont[DejaVuSans.ttf;Canvas Test Family]")).toThrow(/already exists/)
+    const dir = renamedFont("Canvas IntA")
+    if (!dir) return
+    const own = setup({ assets: dir, maxFonts: 2 })
+    await own.exec("$registerFont[font.ttf;Canvas Test Family]")
+    await own.exec("$registerFont[font.ttf;Canvas Test Family]")
+    expect(() => own.exec("$registerFont[font.ttf;Canvas Test Family]")).toThrow(/At most 2 fonts/)
+    const other = setup({ assets: dir })
+    expect(() => other.exec("$registerFont[font.ttf;Canvas Test Family]")).toThrow(/already exists/)
   })
 
   test("the image cache counts source bytes and keys long sources by hash", () => {
@@ -786,5 +808,260 @@ describe("limits and markup", () => {
     expect(px("$createCanvas[a;10;10]$drawRect[0;0;10;10;red;-5]", [0, 0])).toBe("#ff0000")
     expect(px("$createCanvas[a;10;10]$drawRect[0;0;10;10;red;2 -1]", [9, 0])).toBe("#ff0000")
     expect(px("$createCanvas[a;10;10]$progressBar[10;0;-10;5;50]", [0, 0])).toMatch(/^#/)
+  })
+})
+
+describe("security review", () => {
+  const b64 = (b: Uint8Array | string) => Buffer.from(b).toString("base64")
+  const jpeg = (w: number, h: number) => {
+    const c = createCanvas(w, h)
+    const x = c.getContext("2d")
+    x.fillStyle = "#123456"
+    x.fillRect(0, 0, w, h)
+    return new Uint8Array(c.encodeSync("jpeg", 50))
+  }
+  const concat = (...parts: (Uint8Array | number[])[]) => new Uint8Array(parts.flatMap((p) => [...p]))
+  const sof = (w: number, h: number) => [0xff, 0xc0, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3]
+
+  test("a JPEG marker without a length cannot hide the real frame size (decompression bomb)", () => {
+    const real = jpeg(2000, 2000)
+    // SOI, TEM (no length): a parser that reads a length after it jumps 0xFFE1 bytes ahead, onto a fake
+    // 16x16 SOF inside the APP1 payload that libjpeg skips; the real 2000x2000 SOF follows
+    const app1 = new Uint8Array(2 + 0xffff)
+    app1.set([0xff, 0xe1, 0xff, 0xff])
+    app1.set(sof(16, 16), 65509 - 4)
+    const bomb = concat([0xff, 0xd8, 0xff, 0x01], app1, real.subarray(2))
+    expect(probeSize(bomb)).toEqual({ type: "jpeg", width: 2000, height: 2000 })
+    const { exec } = setup({ maxImagePixels: 1000 * 1000 })
+    expect(() => exec(`$imageSize[data:image/jpeg\\;base64,${b64(bomb)}]`)).toThrow(/too large \(2000x2000\)/)
+    const lottie = `data:application/json\\;base64,${b64(
+      JSON.stringify({
+        v: "5.7.0",
+        fr: 30,
+        ip: 0,
+        op: 30,
+        w: 8,
+        h: 8,
+        layers: [],
+        assets: [{ id: "i", w: 16, h: 16, u: "", p: `data:image/jpeg;base64,${b64(bomb)}`, e: 1 }],
+      }),
+    )}`
+    expect(() => exec(`$lottieInfo[${lottie};width]`)).toThrow(/too large \(2000x2000\)/)
+  })
+
+  test("JPEG markers are read as libjpeg reads them; two frame headers are refused", () => {
+    const real = jpeg(30, 20)
+    expect(probeSize(real)).toEqual({ type: "jpeg", width: 30, height: 20 })
+    // fill bytes, TEM and RST before the first segment
+    const filled = concat([0xff, 0xd8, 0xff, 0xff, 0x01, 0xff, 0xd3], real.subarray(2))
+    expect(probeSize(filled)).toEqual({ type: "jpeg", width: 30, height: 20 })
+    // a second SOF, before the scan or after the entropy-coded data
+    const sos = real.findIndex((v, i) => v === 0xff && real[i + 1] === 0xda)
+    expect(probeSize(concat(real.subarray(0, sos), sof(16, 16), real.subarray(sos)))).toBeUndefined()
+    expect(probeSize(concat(real.subarray(0, -2), sof(16, 16), [0xff, 0xd9]))).toBeUndefined()
+    // bytes where a marker belongs, a second SOI
+    expect(probeSize(concat([0xff, 0xd8, 0x00], real.subarray(2)))).toBeUndefined()
+    expect(probeSize(concat([0xff, 0xd8, 0xff, 0xd8], real.subarray(2)))).toBeUndefined()
+  })
+
+  test("code a run starts ($async) shares its canvases and byte budget", async () => {
+    const { client } = setup({ maxRunBytes: 1000 })
+    const errors: unknown[] = []
+    const go = (code: string) =>
+      run(compile(code, client.registry), {
+        data: { client, container: new Container(), message: MSG, args: [] },
+        net: { allowPrivate: true },
+        onError: (e) => errors.push(e),
+      })
+    expect(await go("$createCanvas[a;10;10]$async[$drawRect[0;0;5;5;red]]$wait[20ms]$getPixel[1;1]")).toBe("#ff0000")
+    expect(errors).toEqual([])
+    await go("$createCanvas[a;10;10]$createCanvas[b;10;10]$async[$createCanvas[c;10;10]]$wait[20ms]")
+    expect(String(errors[0])).toMatch(/limit is/)
+    // another run starts from nothing
+    expect(await go("$canvasExists[a]")).toBe("false")
+  })
+
+  test("kept canvases are per guild under a sandbox, and stay within the keep and run limits", () => {
+    const { exec } = setup({ maxRunBytes: 1000, keepBytes: 500 })
+    const as = <T>(guild: string, f: () => T) => withTenant({ guild }, f)
+    as("A", () => exec("$createCanvas[k;10;10;red]$keepCanvas"))
+    expect(as("A", () => exec("$canvasExists[k]"))).toBe("true")
+    expect(as("B", () => exec("$canvasExists[k]"))).toBe("false")
+    for (const code of ["$useCanvas[k]", "$createCanvas[a;10;10]$drawImage[canvas:k;0;0]", "$deleteCanvas[k]"])
+      expect(() => as("B", () => exec(code))).toThrow(/No canvas named "k"/)
+    expect(as("A", () => exec("$useCanvas[k]$getPixel[1;1]"))).toBe("#ff0000")
+    // a kept canvas the run uses counts in its budget, and must still fit in keepBytes when it grows
+    expect(() => as("A", () => exec("$useCanvas[k]$createCanvas[a;10;10]$createCanvas[b;10;10]"))).toThrow(/limit/)
+    expect(() => as("A", () => exec("$useCanvas[k]$addFrame"))).toThrow(/too large to keep/)
+    expect(() => as("A", () => exec("$useCanvas[k]$resizeCanvas[12;12]"))).toThrow(/too large to keep/)
+    expect(as("A", () => exec("$useCanvas[k]$canvasSize[width]-$frameCount"))).toBe("10-0")
+    as("A", () => exec("$deleteCanvas[k]"))
+    expect(as("A", () => exec("$canvasExists[k]"))).toBe("false")
+  })
+
+  test("a guild cannot take another's font family, nor register a font whose own family exists", async () => {
+    const dir = renamedFont("Canvas IntB")
+    if (!dir) return
+    const { exec } = setup({ assets: dir })
+    await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Guild A Family]"))
+    await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Guild A Family]"))
+    expect(() => withTenant({ guild: "B" }, () => exec("$registerFont[font.ttf;Guild A Family]"))).toThrow(
+      /already exists/,
+    )
+    // the file's own family ("Canvas IntB") is guild A's now: another face for it is refused, and removed
+    await expect(
+      Promise.resolve().then(() => withTenant({ guild: "B" }, () => exec("$registerFont[bold.ttf;Guild B Family]"))),
+    ).rejects.toThrow(/own family "Canvas IntB"/)
+    expect(exec("$fontExists[Guild B Family]")).toBe("false")
+    await withTenant({ guild: "A" }, () => exec("$registerFont[bold.ttf;Guild A Family]"))
+    const system = setup({ assets: "/usr/share/fonts/truetype/dejavu" })
+    await expect(
+      Promise.resolve().then(() => system.exec("$registerFont[DejaVuSans.ttf;Fresh Alias Family]")),
+    ).rejects.toThrow(/own family "DejaVu Sans"/)
+    expect(system.exec("$fontExists[Fresh Alias Family]")).toBe("false")
+  })
+
+  test("SVG with <use> or entity declarations is refused before Skia draws it", () => {
+    let defs = '<g id="l0"><rect width="1" height="1"/></g>'
+    for (let l = 1; l <= 5; l++) defs += `<g id="l${l}">${`<use href="#l${l - 1}"/>`.repeat(10)}</g>`
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs>${defs}</defs><use href="#l5"/></svg>`
+    const { exec } = setup()
+    const start = performance.now()
+    expect(() => exec(`$createCanvas[a;8;8]$drawImage[${svg};0;0]`)).toThrow(/<use>/)
+    expect(performance.now() - start).toBeLessThan(200)
+    const entity = `<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY u "x">]><svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>`
+    expect(() => exec(`$imageSize[${entity}]`)).toThrow(/entity/)
+    expect(exec(`$imageSize[<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"/>]`)).toBe(
+      '{"width":8,"height":4}',
+    )
+  })
+
+  test("the ellipsis cut is a binary search and the ellipsis is capped", () => {
+    let calls = 0
+    const measure = (t: string) => {
+      calls++
+      return t.length * 10
+    }
+    const l = layout([{ text: `${"x".repeat(16_000)} y` }], {
+      size: 10,
+      family: "x",
+      maxWidth: 160_000,
+      maxLines: 1,
+      ellipsis: ".".repeat(8000),
+      measure,
+    })
+    expect(l.lines[0]?.map((p) => p.text.length)).toEqual([8000, 8000])
+    expect(calls).toBeLessThan(100)
+    const { exec } = setup()
+    expect(() => exec(`$createCanvas[a;10;10]$textBox[a b;0;0;10;maxLines=1;ellipsis=${".".repeat(33)}]`)).toThrow(
+      /at most 32/,
+    )
+    expect(() => exec(`$createCanvas[a;10;10]$textBox[a b;0;0;10;maxLines=1;ellipsis=${".".repeat(32)}]`)).not.toThrow()
+  })
+
+  test("a text box loads at most 64 emoji images and does not retry failed ones at once", async () => {
+    const emoji = [...Array(400)]
+      .map((_, i) => String.fromCodePoint(0x1f300 + i))
+      .filter((c) => /^\p{Extended_Pictographic}$/u.test(c))
+      .slice(0, 200)
+    expect(emoji.length).toBe(200)
+    const { exec } = setup({ emoji: `${base}/emoji/{code}.png` })
+    const count = () => [...hits].filter(([p]) => p.startsWith("/emoji/")).reduce((a, [, n]) => a + n, 0)
+    await exec(`$createCanvas[a;100;100]$textBox[${emoji.join("")};0;0;1000;size=10]`)
+    expect(count()).toBe(64)
+    await exec(`$createCanvas[a;100;100]$textBox[${emoji.slice(0, 64).join("")};0;0;1000;size=10]`)
+    expect(count()).toBe(64)
+  })
+
+  test("a word that does not start in the room left on a line starts a new one", () => {
+    const measure = (t: string) => [...t].reduce((a, c) => a + (c === "i" ? 5 : 10), 0)
+    const word = "b".repeat(25)
+    const l = layout([{ text: `aaaaaaaai ${word} c` }], { size: 10, family: "x", maxWidth: 100, measure })
+    expect(l.widths).toEqual([85, 100, 100, 70])
+    expect(l.widths.every((w) => w <= 100)).toBe(true)
+    expect(l.lines.map((line) => line.map((p) => p.text).join("")).join("|")).toBe(
+      `aaaaaaaai |${word.slice(0, 10)}|${word.slice(10, 20)}|${word.slice(20)} c`,
+    )
+  })
+
+  test("the rank card's accent works as markup for ints, bare hex and gradients; status is not a lookup", async () => {
+    for (const accent of ["5793266", "5865f2", "0x5865f2", "linear-gradient(90deg, #ff0000, blue)", "#abc"]) {
+      const { exec, ext } = setup()
+      const texts: string[] = []
+      const textBox = ext.engine.textBox.bind(ext.engine)
+      ext.engine.textBox = (...a: Parameters<typeof textBox>) => {
+        texts.push(a[2])
+        return textBox(...a)
+      }
+      await exec(`$rankCard[avatar=;username=x;level=7;accent=${accent}]`)
+      const spans = parseRich(texts[0] as string, isColor)
+      expect(spans.map((s) => s.text).join("")).toBe("LEVEL 7")
+      expect(spans.filter((s) => s.text.trim()).every((s) => s.color)).toBe(true)
+    }
+    const { exec } = setup()
+    for (const status of ["constructor", "toString", "__proto__"])
+      expect(() => exec(`$rankCard[avatar=;username=x;status=${status}]`)).toThrow(/Invalid colour/)
+  })
+
+  test("text boxes, layouts and cards take no options", async () => {
+    const { exec, files } = setup()
+    expect(exec("$createCanvas[a;10;10]$textBox[hi;0;0;10]$layout[row;;0]")).toBe("")
+    for (const card of ["$rankCard", "$welcomeCard", "$profileCard"]) {
+      await exec(`${card}$attachCanvas`)
+      expect(files()[0]?.name).toMatch(/Card\.png$/)
+    }
+  })
+
+  test("images and GIFs share one cache budget", async () => {
+    const a = new LRU<number>(100, 60_000)
+    const b = new LRU<number>(100, 60_000, a as LRU<unknown>)
+    a.set("x", 1, 60)
+    b.set("x", 2, 60)
+    expect(a.size + b.size).toBeLessThanOrEqual(100)
+    expect([a.get("x"), b.get("x")]).toEqual([undefined, 2])
+    const { exec, ext } = setup({ cacheBytes: 700 })
+    await exec(`$loadImage[${base}/red.png]$gifInfo[${base}/anim.gif;frames]`)
+    const gif = new GifEncoder(10, 10, { repeat: 0 })
+    gif.addFrame(new Uint8Array(400).fill(255), 10, 10, { delay: 10 })
+    await exec(`$gifInfo[data:image/gif\\;base64,${b64(new Uint8Array(gif.finish()))};frames]`)
+    expect(ext.engine.images.size + ext.engine.gifs.size).toBeLessThanOrEqual(700)
+  })
+
+  test("trusted bases end at a path boundary; emoji URLs match the template", () => {
+    const { engine } = defeatCanvas({ cdn: "https://cdn.example/discord", emoji: "https://e.example/tw/{code}.png" })
+    expect(engine.trusted("https://cdn.example/discord/avatars/1.png")).toBe(true)
+    expect(engine.trusted("https://cdn.example/discord")).toBe(true)
+    expect(engine.trusted("https://cdn.example/discord-admin/secret")).toBe(false)
+    expect(engine.trusted("https://e.example/tw/1f600-200d-1f525.png")).toBe(true)
+    expect(engine.trusted("https://e.example/tw/../admin.png")).toBe(false)
+    expect(engine.trusted("https://e.example/tw/x/admin.png")).toBe(false)
+    expect(engine.trusted("https://e.example/twx/1f600.png")).toBe(false)
+  })
+
+  test("an invalid font or size is an error, not a cached measurement of another font", () => {
+    const { exec, ext } = setup()
+    for (const opt of ["weight=xyz", "size=0", "size=-5", "size=1e30", "font=10px", "fit=true;minSize=0"])
+      expect(() => exec(`$createCanvas[a;10;10]$textBox[hi;0;0;10;${opt}]`)).toThrow(/invalid font|size/i)
+    expect(() => ext.engine.measure("hi", "not a font")).toThrow(/Invalid font/)
+    expect(ext.engine.measure("hi", "bold 20px sans-serif")).toBeGreaterThan(
+      ext.engine.measure("hi", "10px sans-serif"),
+    )
+  })
+
+  test("Lottie image assets must be base64 data:image URIs", () => {
+    const { exec } = setup()
+    const anim = (p: string) =>
+      `data:application/json\\;base64,${b64(
+        JSON.stringify({ v: "5.7.0", fr: 30, ip: 0, op: 30, w: 8, h: 8, layers: [], assets: [{ id: "i", p, e: 1 }] }),
+      )}`
+    const ok = `data:image/png;base64,${b64(png(2, 2))}`
+    expect(exec(`$lottieInfo[${anim(ok)};width]`)).toBe("8")
+    for (const p of [
+      `data:text/plain;base64,${b64(png(2, 2))}`,
+      `data:image/png,${encodeURIComponent("x")}`,
+      `${ok}!`,
+      `data:image/png;base64,${b64(png(2, 2))}=AAAA`,
+    ])
+      expect(() => exec(`$lottieInfo[${anim(p)};width]`)).toThrow(/base64 data:image/)
   })
 })

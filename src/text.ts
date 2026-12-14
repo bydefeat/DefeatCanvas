@@ -223,12 +223,19 @@ const wrap = (items: (Piece | "\n")[], max: number, measure: Measure): Piece[][]
       continue
     }
     if (item.width > max && !item.emoji) {
-      const room = line.length ? max - width : max
-      const parts = breakChars(item, room > 0 ? room : max, max, measure)
-      parts.forEach((part, i) => {
-        if (i > 0 || room <= 0) newline()
+      // the word starts on this line only if its first character fits in what is left of it
+      let room = line.length ? max - width : max
+      if (room < max) {
+        const first = String.fromCodePoint(item.text.codePointAt(0) ?? 0)
+        if (room <= 0 || measure(first, item.font) > room) {
+          newline()
+          room = max
+        }
+      }
+      breakChars(item, room, max, measure).forEach((part, i) => {
+        if (i > 0) newline()
         ;(lines.at(-1) as Piece[]).push(part)
-        width = part.width
+        width += part.width
       })
       continue
     }
@@ -237,6 +244,21 @@ const wrap = (items: (Piece | "\n")[], max: number, measure: Measure): Piece[][]
     width = item.width
   }
   return lines
+}
+
+/** The longest start of `text` (whole code points) no wider than `room`, found by binary search. */
+const longestFit = (text: string, font: string, room: number, measure: Measure): string => {
+  const at: number[] = []
+  for (let i = 0; i < text.length; i += (text.codePointAt(i) ?? 0) > 0xffff ? 2 : 1) at.push(i)
+  at.push(text.length)
+  let good = 0
+  let bad = at.length
+  while (bad - good > 1) {
+    const mid = (good + bad) >> 1
+    if (measure(text.slice(0, at[mid]), font) <= room) good = mid
+    else bad = mid
+  }
+  return text.slice(0, at[good])
 }
 
 const ellipsize = (line: Piece[], max: number, ellipsis: string, measure: Measure): Piece[] => {
@@ -248,8 +270,7 @@ const ellipsize = (line: Piece[], max: number, ellipsis: string, measure: Measur
     const p = out.pop() as Piece
     if (p.space || p.emoji) continue
     const room = max - dots.width - out.reduce((a, q) => a + q.width, 0)
-    let text = p.text
-    while (text && measure(text, p.font) > room) text = [...text].slice(0, -1).join("")
+    const text = longestFit(p.text, p.font, room, measure)
     if (text) {
       out.push({ ...p, text, width: measure(text, p.font) })
       break

@@ -6,7 +6,9 @@ import {
   arg,
   type Ctx,
   contextUser,
+  currentTenant,
   DefeatError,
+  defaultNet,
   defineExtension,
   defineFunction,
   discord,
@@ -14,6 +16,7 @@ import {
   type FunctionDef,
   type MaybePromise,
   type NetPolicy,
+  tenantKey,
   then,
   type Value,
 } from "@bydefeat/defeatscript"
@@ -31,7 +34,7 @@ import {
 import { COLOR_FORMATS, formatColor, isColor, parseColor } from "@/color"
 import { type DecodedGif, decodeGif } from "@/gif"
 import { fetchBytes, LRU, probeSize } from "@/images"
-import { escapeRich, type Layout, layout, parseRich } from "@/text"
+import { escapeRich, fontString, type Layout, layout, parseRich } from "@/text"
 
 export { formatColor, isColor, parseColor, toRGBA } from "@/color"
 export { decodeGif } from "@/gif"
@@ -65,6 +68,8 @@ export interface Board {
   ctx: SKRSContext2D
   frames: { data: Uint8Array; delay: number; width: number; height: number }[]
   loops: number
+  /** Its key in CanvasEngine.kept while it is kept. */
+  keptAs?: string
 }
 
 interface RunState {
@@ -114,6 +119,19 @@ const STATUS: { [k: string]: string } = { online: "#23a55a", idle: "#f0b232", dn
 const MAX_ITEMS = 1_000_000
 /** Longest text $textBox, $drawText and $measureText take: layout and measuring cost grow with it. */
 const MAX_TEXT = 20_000
+/** Longest $textBox ellipsis: it is measured and drawn on the last line. */
+const MAX_ELLIPSIS = 32
+/** Largest $textBox font size in px. */
+const MAX_FONT_SIZE = 2048
+/** Distinct emoji images one $textBox loads; any more are drawn with fonts. */
+const MAX_EMOJI = 64
+/** How long an emoji image that failed to load is not tried again (ms). */
+const EMOJI_RETRY = 60_000
+/**
+ * SVG that Skia would take seconds to draw: each <use> draws its target again, so a few levels of them
+ * multiply into millions of shapes (and entity declarations could hide the <use> elements from this check).
+ */
+const SVG_REFUSED = /<(?:[\w.-]+:)?use[\s/>]|<!ENTITY/i
 /**
  * Generic CSS families and common system fonts: registering a font under one would change the text of every
  * script that uses it (installed families are refused too, see fontAllowed).
@@ -292,21 +310,45 @@ export const gradient = (c: SKRSContext2D, input: string, box: Box): CanvasGradi
   return g
 }
 
+/**
+ * A colour as $textBox markup takes it (#hex or rgba(...)): Discord ints and bare hex are not tags, and a
+ * gradient or pattern is not a colour, so it gives its first colour stop or the fallback.
+ */
+const markupColor = (style: string, fallback: string): string => {
+  const s = style.trim()
+  if (isColor(s)) return parseColor(s)
+  const g = /^(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i.exec(s)
+  for (const part of g ? splitTop(g[1] as string) : []) {
+    const c = /^(.*?)(?:\s+-?[\d.]+%?)?$/.exec(part)?.[1] ?? part
+    if (isColor(c)) return parseColor(c)
+  }
+  return fallback
+}
+
 const isStyle = (s: string) => /^(linear|radial|conic)-gradient\(|^pattern\(/i.test(s.trim()) || isColor(s)
 
 export class CanvasEngine {
   readonly options: Required<Omit<CanvasOptions, "assets">> & { assets?: string }
   readonly images: LRU<Drawable>
   readonly gifs: LRU<DecodedGif>
+  /** Kept canvases by keptKey: under a sandbox each guild has its own names. */
   readonly kept = new Map<string, Board>()
-  /** Families $registerFont registered through this engine, lower case. */
-  readonly fonts = new Set<string>()
+  /**
+   * Families $registerFont registered through this engine, lower case, each with who registered it (its
+   * guild under a sandbox): no one else may register a font under it.
+   */
+  readonly fonts = new Map<string, string>()
   /** Fonts this engine registered, each one held by the process for good. */
   private registered = 0
   private readonly inflight = new Map<string, Promise<unknown>>()
-  private readonly runs = new WeakMap<Ctx, RunState>()
+  /** Keyed by the run's network policy object, which DefeatScript makes for each run and its forks share. */
+  private readonly runs = new WeakMap<object, RunState>()
   private readonly measurer = createCanvas(1, 1).getContext("2d")
   private readonly widths = new Map<string, number>()
+  /** Font strings as the measuring context reads them back (an invalid one: undefined). */
+  private readonly effective = new Map<string, string | undefined>()
+  /** Emoji images that failed to load, not tried again for a while. */
+  private readonly failedEmoji: LRU<true>
 
   constructor(options: CanvasOptions = {}) {
     this.options = {
@@ -326,22 +368,45 @@ export class CanvasEngine {
       ...options,
       assets: options.assets ? resolve(options.assets) : undefined,
     }
+    // decoded images and GIFs share one budget of cacheBytes
     this.images = new LRU(this.options.cacheBytes, this.options.cacheTTL)
-    this.gifs = new LRU(this.options.cacheBytes, this.options.cacheTTL)
+    this.gifs = new LRU<DecodedGif>(this.options.cacheBytes, this.options.cacheTTL, this.images as LRU<unknown>)
+    this.failedEmoji = new LRU(10_000, EMOJI_RETRY)
   }
 
+  /**
+   * The canvases, boxes and image names of a run. Code a run starts and does not wait for ($async, timers,
+   * collectors, socket events) runs in a forked context: it shares the run's state and its byte budget,
+   * or a loop of $async could hold maxRunBytes for each fork. Forks share the run's network policy
+   * object (each run gets its own); a context with the process-wide default has no run to share with.
+   */
   run(ctx: Ctx): RunState {
-    let s = this.runs.get(ctx)
+    const key: object = ctx.env.net && ctx.env.net !== defaultNet ? ctx.env.net : ctx
+    let s = this.runs.get(key)
     if (!s) {
       s = { boards: new Map(), boxes: new Map(), aliases: new Map() }
-      this.runs.set(ctx, s)
+      this.runs.set(key, s)
     }
     return s
   }
 
+  /** The name a kept canvas is stored under: under a sandbox, prefixed by the guild (or DM) of the run. */
+  keptKey(name: string): string {
+    const tenant = currentTenant()
+    return tenant ? `${tenantKey(tenant)}\u0000${name}` : name
+  }
+
   board(ctx: Ctx, name?: string): Board {
     const s = this.run(ctx)
-    const b = name ? (s.boards.get(name) ?? this.kept.get(name)) : s.current
+    let b = name ? s.boards.get(name) : s.current
+    if (!b && name) {
+      b = this.kept.get(this.keptKey(name))
+      // a kept canvas this run touches counts in its byte budget, as one it created would
+      if (b) {
+        this.budget(ctx, CanvasEngine.bytes(b))
+        s.boards.set(name, b)
+      }
+    }
     if (!b) throw new DefeatError(name ? `No canvas named "${name}"` : "No canvas yet, call $createCanvas first")
     return b
   }
@@ -374,15 +439,43 @@ export class CanvasEngine {
   keep(b: Board): void {
     if (CanvasEngine.bytes(b) > this.options.keepBytes)
       throw new DefeatError(`Canvas "${b.name}" is too large to keep (limit ${this.options.keepBytes} bytes)`)
-    this.kept.delete(b.name)
-    this.kept.set(b.name, b)
+    const key = b.keptAs ?? this.keptKey(b.name)
+    const old = this.kept.get(key)
+    if (old && old !== b) old.keptAs = undefined
+    this.kept.delete(key)
+    this.kept.set(key, b)
+    b.keptAs = key
     let total = 0
     for (const k of this.kept.values()) total += CanvasEngine.bytes(k)
     for (const [name, k] of this.kept) {
       if (this.kept.size <= this.options.keep && total <= this.options.keepBytes) break
       this.kept.delete(name)
+      k.keptAs = undefined
       total -= CanvasEngine.bytes(k)
     }
+  }
+
+  /** Stops keeping a canvas. */
+  unkeep(b: Board): void {
+    if (b.keptAs && this.kept.get(b.keptAs) === b) this.kept.delete(b.keptAs)
+    b.keptAs = undefined
+  }
+
+  /**
+   * Checks that a canvas may grow by `extra` bytes (a resize or a GIF frame): the run's budget, and for a
+   * kept canvas the keep limit, as the canvas stays kept with its new size.
+   */
+  grow(ctx: Ctx, b: Board, extra: number): void {
+    this.budget(ctx, extra)
+    if (b.keptAs && CanvasEngine.bytes(b) + extra > this.options.keepBytes)
+      throw new DefeatError(
+        `Kept canvas "${b.name}" would be too large to keep (limit ${this.options.keepBytes} bytes)`,
+      )
+  }
+
+  /** After a kept canvas changed size: the other kept canvases still fit in keepBytes. */
+  regrow(b: Board): void {
+    if (b.keptAs && this.kept.get(b.keptAs) === b) this.keep(b)
   }
 
   create(ctx: Ctx, name: string, w: number, h: number): Board {
@@ -396,11 +489,33 @@ export class CanvasEngine {
     return b
   }
 
+  /**
+   * The font a string selects, as Skia reads it, or undefined when Skia ignores it (an invalid font would
+   * otherwise be measured with whichever font was set before, and cached so for everyone).
+   */
+  fontOf(font: string): string | undefined {
+    if (this.effective.has(font)) return this.effective.get(font)
+    const m = this.measurer
+    m.font = "10px sans-serif"
+    m.font = font
+    let out: string | undefined = m.font
+    if (out === "10px sans-serif") {
+      m.font = "11px serif"
+      m.font = font
+      if (m.font === "11px serif") out = undefined
+    }
+    if (this.effective.size > 10_000) this.effective.clear()
+    this.effective.set(font, out)
+    return out
+  }
+
   measure = (text: string, font: string): number => {
-    const key = `${font}\n${text}`
+    const eff = this.fontOf(font)
+    if (eff === undefined) throw new DefeatError(`Invalid font "${font}"`)
+    const key = `${eff}\n${text}`
     let w = this.widths.get(key)
     if (w === undefined) {
-      this.measurer.font = font
+      this.measurer.font = eff
       w = this.measurer.measureText(text).width
       // only short strings (words) repeat: long ones, such as the prefixes of a broken word, would fill it
       if (text.length <= 256) {
@@ -416,18 +531,32 @@ export class CanvasEngine {
     if (!info) throw new DefeatError(`${label} is not a supported image (png, jpeg, gif, webp, avif, svg)`)
     if (info.width * info.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${info.width}x${info.height})`)
+    if (info.type === "svg" && SVG_REFUSED.test(Buffer.from(bytes).toString("utf8")))
+      throw new DefeatError(`${label}: SVG with <use> elements or entity declarations is not supported`)
     const img = new Image()
     img.src = Buffer.from(bytes)
     if (!img.width || !img.height) throw new DefeatError(`${label} could not be decoded`)
     if (img.width * img.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${img.width}x${img.height})`)
+    if (info.type !== "svg") {
+      // decode now, once, and check the size Skia decoded against the header: a file it reads differently
+      // from probeSize is refused here instead of being cached and drawn
+      createCanvas(1, 1).getContext("2d").drawImage(img, 0, 0, 1, 1)
+      const w = img.naturalWidth
+      const h = img.naturalHeight
+      // (an EXIF orientation may swap the sides)
+      const same = (w === info.width && h === info.height) || (w === info.height && h === info.width)
+      if (!w || !h || (info.width && !same) || w * h > this.options.maxImagePixels)
+        throw new DefeatError(`${label} could not be decoded as the ${info.type} its header describes`)
+    }
     return img
   }
 
   /**
-   * Loads a Lottie animation after checking its image assets: an embedded data URI is checked against
-   * maxImageBytes and maxImagePixels from its header (Skia decodes it unchecked), and a file or URL
-   * reference is refused, as Skia would read it from the bot's disk without the network policy.
+   * Loads a Lottie animation after checking its image assets: an embedded `data:image/...;base64,` URI is
+   * checked against maxImageBytes and maxImagePixels from its header (Skia decodes it unchecked), and any
+   * other reference is refused: a file or URL would be read from the bot's disk without the network policy,
+   * and a data URI Skia could decode differently from us (not base64, stray characters) is not checked.
    */
   lottie(bytes: Uint8Array): LottieAnimation {
     let json: { assets?: unknown; fonts?: { list?: unknown } }
@@ -441,6 +570,8 @@ export class CanvasEngine {
       const p = a?.p
       if (typeof p !== "string" || !p) continue
       if (!/^data:/i.test(p)) throw new DefeatError(`Lottie asset ${i} refers to an external file, only data URIs work`)
+      if (!/^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/]*={0,2}$/i.test(p))
+        throw new DefeatError(`Lottie asset ${i} must be a base64 data:image/... URI`)
       const data = dataURI(p)
       if (data.length > this.options.maxImageBytes) throw new DefeatError(`Lottie asset ${i} is too large`)
       const info = probeSize(data)
@@ -454,17 +585,26 @@ export class CanvasEngine {
     return LottieAnimation.loadFromData(Buffer.from(bytes))
   }
 
+  /** Who registers a font now: the run's guild (or DM) under a sandbox, else the bot. */
+  fontOwner(): string {
+    const tenant = currentTenant()
+    return tenant ? `tenant:${tenantKey(tenant)}` : "bot"
+  }
+
   /**
    * Fonts are process-wide: a script may not replace a generic or existing family (it would change the
-   * text of every other script and guild), only add new ones, at most maxFonts per engine.
+   * text of every other script and guild), only add new ones, at most maxFonts per engine. A family it
+   * registered itself it may register again; under a sandbox, a family is its guild's.
    */
-  fontAllowed(family: string): void {
+  fontAllowed(family: string, owner = this.fontOwner()): void {
     const name = family.trim().toLowerCase()
     if (!name) throw new DefeatError("A font needs a family name")
     if (this.registered >= this.options.maxFonts)
       throw new DefeatError(`At most ${this.options.maxFonts} fonts can be registered`)
-    if (this.fonts.has(name)) return
+    const by = this.fonts.get(name)
+    if (by === owner) return
     if (
+      by !== undefined ||
       RESERVED_FONTS.has(name) ||
       GlobalFonts.has(family) ||
       GlobalFonts.families.some((f) => f.family.toLowerCase() === name)
@@ -472,8 +612,31 @@ export class CanvasEngine {
       throw new DefeatError(`Font family "${family}" already exists, register the font under a new name`)
   }
 
-  fontRegistered(family: string): void {
-    this.fonts.add(family.trim().toLowerCase())
+  /**
+   * Registers a font under `family`. The file's own family name is registered too (Skia adds the face to
+   * it), so it must pass the same checks: a font naming itself "Arial" or another guild's family would
+   * otherwise change their text. Such a font is removed again and refused.
+   */
+  registerFont(bytes: Uint8Array, family: string): void {
+    const owner = this.fontOwner()
+    this.fontAllowed(family, owner)
+    const before = new Map(GlobalFonts.families.map((f) => [f.family.toLowerCase(), f.styles.length]))
+    const key = GlobalFonts.register(Buffer.from(bytes), family)
+    if (!key) throw new DefeatError(`Could not register font "${family}"`)
+    const added: string[] = []
+    for (const f of GlobalFonts.families) {
+      const name = f.family.toLowerCase()
+      if (name === family.trim().toLowerCase() || before.get(name) === f.styles.length) continue
+      const fresh = !before.has(name) && !RESERVED_FONTS.has(name)
+      if (this.fonts.get(name) !== owner && !fresh) {
+        GlobalFonts.remove(key)
+        throw new DefeatError(
+          `The font's own family "${f.family}" already exists, only fonts with a family name of their own can be registered`,
+        )
+      }
+      added.push(name)
+    }
+    for (const name of [family.trim().toLowerCase(), ...added]) this.fonts.set(name, owner)
     this.registered++
   }
 
@@ -493,18 +656,25 @@ export class CanvasEngine {
   }
 
   /**
-   * Whether a URL is under one the bot owner configured (cdn, emoji): those are fetched even from a
-   * private address, so a self-hosted mirror works. Scripts' own URLs follow the client's network policy.
+   * Whether a URL is one the bot owner configured (under the cdn, or an emoji URL the emoji template
+   * makes): those are fetched even from a private address, so a self-hosted mirror works. Scripts' own URLs
+   * follow the client's network policy.
    */
   trusted(url: string): boolean {
-    const bases = [this.options.cdn, this.options.emoji ? this.options.emoji.split("{code}")[0] : undefined]
+    const { cdn, emoji } = this.options
+    if (emoji) {
+      const [prefix = "", suffix = ""] = emoji.split("{code}")
+      if (url.startsWith(prefix) && url.endsWith(suffix)) {
+        const code = url.slice(prefix.length, url.length - suffix.length)
+        if (url.length >= prefix.length + suffix.length && /^[0-9a-f]+(-[0-9a-f]+)*$/.test(code)) return true
+      }
+    }
     try {
       const u = new URL(url)
-      return bases.some((b) => {
-        if (!b) return false
-        const base = new URL(b)
-        return u.origin === base.origin && u.pathname.startsWith(base.pathname)
-      })
+      const base = new URL(cdn)
+      // a path boundary: a cdn at /discord does not trust /discord-admin
+      const dir = base.pathname.endsWith("/") ? base.pathname : `${base.pathname}/`
+      return u.origin === base.origin && (u.pathname === base.pathname || u.pathname.startsWith(dir))
     } catch {
       return false
     }
@@ -816,53 +986,79 @@ export class CanvasEngine {
     const current = /([\d.]+)px\s+(.+)$/.exec(b.ctx.font)
     const size = numOpt(fn, o, "size", Number(current?.[1] ?? 24))
     const height = o.height ? numOpt(fn, o, "height", 0) : undefined
+    const minSize = o.fit === "true" ? numOpt(fn, o, "minSize", 8) : o.minSize ? numOpt(fn, o, "minSize", 0) : undefined
+    for (const [key, v] of [
+      ["size", size],
+      ["minSize", minSize],
+    ] as const)
+      if (v !== undefined && !(v > 0 && v <= MAX_FONT_SIZE))
+        throw new DefeatError(`${fn}: ${key} must be above 0 and at most ${MAX_FONT_SIZE}, got ${v}`)
+    if (o.ellipsis !== undefined && [...o.ellipsis].length > MAX_ELLIPSIS)
+      throw new DefeatError(`${fn}: the ellipsis may be at most ${MAX_ELLIPSIS} characters`)
+    const family = o.font || current?.[2] || "sans-serif"
+    // every size the layout tries makes the same font string around it: a font Skia would ignore is an error
+    if (this.fontOf(fontString(size, family, false, false, o.weight)) === undefined)
+      throw new DefeatError(`${fn}: invalid font "${o.weight ? `${o.weight} ` : ""}${family}"`)
     const spans = parseRich(text, isColor, this.options.emoji, this.options.cdn)
     const l = layout(spans, {
       size,
-      family: o.font || current?.[2] || "sans-serif",
+      family,
       weight: o.weight,
       maxWidth: w,
       maxHeight: height,
       maxLines: o.maxLines ? numOpt(fn, o, "maxLines", 0) : undefined,
-      minSize: o.fit === "true" ? numOpt(fn, o, "minSize", 8) : o.minSize ? numOpt(fn, o, "minSize", 0) : undefined,
+      minSize,
       lineHeight: numOpt(fn, o, "lineHeight", 1.2),
       ellipsis: o.ellipsis,
       measure: this.measure,
     })
+    // a text full of different emoji would fetch each one: past MAX_EMOJI they are drawn with fonts, as is
+    // an emoji whose image failed to load a short while ago
     const emojis = [...new Set(l.lines.flat().flatMap((p) => (p.emoji ? [p.emoji] : [])))]
+      .filter((e) => !this.failedEmoji.get(this.cacheKey(ctx, e)))
+      .slice(0, MAX_EMOJI)
+    const loadEmoji = (e: string): MaybePromise<Drawable | undefined> => {
+      const failed = () => {
+        this.failedEmoji.set(this.cacheKey(ctx, e), true)
+        return undefined
+      }
+      try {
+        const r = this.load(ctx, e)
+        return r instanceof Promise ? r.catch(failed) : r
+      } catch {
+        return failed()
+      }
+    }
     const box = { x, y, w, h: height ?? l.lines.length * l.lineHeight }
-    return then(
-      all<unknown>([this.style(ctx, b, o.color, box), all(emojis.map((e) => settle(() => this.load(ctx, e))))]),
-      (res) => {
-        const base = res[0] as Style | undefined
-        const imgs = res[1] as (Drawable | undefined)[]
-        const loaded = new Map(emojis.map((e, i) => [e, imgs[i]]))
-        const c = b.ctx
-        const align = o.align === "center" ? 0.5 : o.align === "right" ? 1 : 0
-        const valign = o.valign === "middle" ? 0.5 : o.valign === "bottom" ? 1 : 0
-        const top = y + (box.h - l.lines.length * l.lineHeight) * valign
-        c.save()
-        c.textBaseline = "middle"
-        c.textAlign = "left"
-        c.letterSpacing = "0px"
-        l.lines.forEach((line, i) => {
-          let cx = x + (w - (l.widths[i] as number)) * align
-          const cy = top + i * l.lineHeight + l.lineHeight / 2
-          for (const p of line) {
-            const img = p.emoji ? loaded.get(p.emoji) : undefined
-            if (img) c.drawImage(img, cx + l.size * 0.05, cy - l.size / 2, l.size, l.size)
-            else if (!p.space) {
-              c.font = p.font
-              c.fillStyle = p.color ? parseColor(p.color) : (base ?? b.ctx.fillStyle)
-              c.fillText(p.text, cx, cy)
-            }
-            cx += p.width
+    return then(all<unknown>([this.style(ctx, b, o.color, box), all(emojis.map(loadEmoji))]), (res) => {
+      const base = res[0] as Style | undefined
+      const imgs = res[1] as (Drawable | undefined)[]
+      const loaded = new Map(emojis.map((e, i) => [e, imgs[i]]))
+      const c = b.ctx
+      const align = o.align === "center" ? 0.5 : o.align === "right" ? 1 : 0
+      const valign = o.valign === "middle" ? 0.5 : o.valign === "bottom" ? 1 : 0
+      const top = y + (box.h - l.lines.length * l.lineHeight) * valign
+      c.save()
+      c.textBaseline = "middle"
+      c.textAlign = "left"
+      c.letterSpacing = "0px"
+      l.lines.forEach((line, i) => {
+        let cx = x + (w - (l.widths[i] as number)) * align
+        const cy = top + i * l.lineHeight + l.lineHeight / 2
+        for (const p of line) {
+          const img = p.emoji ? loaded.get(p.emoji) : undefined
+          if (img) c.drawImage(img, cx + l.size * 0.05, cy - l.size / 2, l.size, l.size)
+          else if (!p.space) {
+            c.font = p.font
+            c.fillStyle = p.color ? parseColor(p.color) : (base ?? b.ctx.fillStyle)
+            c.fillText(p.text, cx, cy)
           }
-        })
-        c.restore()
-        return l
-      },
-    )
+          cx += p.width
+        }
+      })
+      c.restore()
+      return l
+    })
   }
 
   encode(b: Board, format: Format, quality?: number): Uint8Array {
@@ -1013,7 +1209,10 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         const s = e.run(ctx)
         const b = cur(ctx, name)
         s.boards.delete(b.name)
-        e.kept.delete(b.name)
+        // the canvas, and a kept one of the same name (of this guild under a sandbox)
+        e.unkeep(b)
+        const kept = e.kept.get(e.keptKey(b.name))
+        if (kept) e.unkeep(kept)
         if (s.current === b) s.current = undefined
       },
     }),
@@ -1027,7 +1226,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
     defineFunction({
       name: "$canvasExists",
       args: [arg.string()],
-      run: (ctx, name) => e.run(ctx).boards.has(name) || e.kept.has(name),
+      run: (ctx, name) => e.run(ctx).boards.has(name) || e.kept.has(e.keptKey(name)),
     }),
     defineFunction({
       name: "$canvasSize",
@@ -1043,13 +1242,14 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       run: (ctx, w, h, mode) => {
         e.size(w, h)
         const b = cur(ctx)
-        e.budget(ctx, w * h * 4 - b.canvas.width * b.canvas.height * 4)
+        e.grow(ctx, b, w * h * 4 - b.canvas.width * b.canvas.height * 4)
         const copy = createCanvas(b.canvas.width, b.canvas.height)
         copy.getContext("2d").drawImage(b.canvas, 0, 0)
         b.canvas.width = w
         b.canvas.height = h
         if (mode === "scale") b.ctx.drawImage(copy, 0, 0, w, h)
         else b.ctx.drawImage(copy, 0, 0)
+        e.regrow(b)
       },
     }),
     defineFunction({
@@ -1563,8 +1763,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
     }),
     defineFunction({
       name: "$textBox",
-      args: [arg.string(), arg.number(), arg.number(), arg.number(), arg.string().rest()],
-      run: (ctx, text, x, y, w, opts) =>
+      args: [arg.string(), arg.number(), arg.number(), arg.number(), arg.string().optional().rest()],
+      run: (ctx, text, x, y, w, opts = []) =>
         then(
           e.textBox(
             ctx,
@@ -1607,12 +1807,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
             : /^data:/i.test(src)
               ? e.bytes(ctx, src)
               : e.file(ctx, src),
-          (bytes) => {
-            e.fontAllowed(family)
-            if (!GlobalFonts.register(Buffer.from(bytes), family))
-              throw new DefeatError(`Could not register font "${family}"`)
-            e.fontRegistered(family)
-          },
+          (bytes) => e.registerFont(bytes, family),
         )
       },
     }),
@@ -1817,13 +2012,14 @@ export function functions(e: CanvasEngine): FunctionDef[] {
           throw new DefeatError(
             `Frames must all have the same size: the first is ${first.width}x${first.height}, the canvas is ${width}x${height} ($clearFrames starts over)`,
           )
-        e.budget(ctx, bytes)
+        e.grow(ctx, b, bytes)
         b.frames.push({
           data: new Uint8Array(pixels(b, 0, 0, width, height).buffer),
           delay: delay ?? 100,
           width,
           height,
         })
+        e.regrow(b)
       },
     }),
     defineFunction({
@@ -1876,8 +2072,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
 
     defineFunction({
       name: "$layout",
-      args: [arg.enum(["row", "column"]), arg.string(), arg.number(), arg.string().rest()],
-      run: (ctx, dir, where, gap, items) => {
+      args: [arg.enum(["row", "column"]), arg.string(), arg.number(), arg.string().optional().rest()],
+      run: (ctx, dir, where, gap, items = []) => {
         const b = cur(ctx)
         const box = area(e, ctx, b, where)
         const entries = items
@@ -1923,8 +2119,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
 
     defineFunction({
       name: "$rankCard",
-      args: [arg.string().rest()],
-      run: (ctx, opts) => {
+      args: [arg.string().optional().rest()],
+      run: (ctx, opts = []) => {
         const fn = "$rankCard"
         const o = named(fn, opts, [
           "user",
@@ -1941,6 +2137,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
           "name",
         ])
         const accent = o.accent || "#5865f2"
+        // the accent as a colour tag in the text: a colour the markup takes, the first colour of a gradient
+        const tag = markupColor(accent, "#5865f2")
         const xp = numOpt(fn, o, "xp", 0)
         const needed = numOpt(fn, o, "needed", 100)
         const { b, bgStep } = card(ctx, o.name || "rankCard", 934, 282, o.background || "#1e1f22")
@@ -1953,14 +2151,22 @@ export function functions(e: CanvasEngine): FunctionDef[] {
             () => u.avatar && e.avatar(ctx, b, u.avatar, 50, 51, 180, 6, accent),
             () =>
               o.status &&
-              e.paint(ctx, b, STATUS[o.status] ?? o.status, full(b), "fill", undefined, (c) => {
-                c.arc(200, 201, 22, 0, Math.PI * 2)
-              }),
+              e.paint(
+                ctx,
+                b,
+                Object.hasOwn(STATUS, o.status) ? STATUS[o.status] : o.status,
+                full(b),
+                "fill",
+                undefined,
+                (c) => {
+                  c.arc(200, 201, 22, 0, Math.PI * 2)
+                },
+              ),
             () =>
               e.textBox(
                 ctx,
                 b,
-                `${o.rank ? `<#b5bac1>RANK</> **#${escapeRich(o.rank)}**   ` : ""}<${accent}>LEVEL</> **<${accent}>${escapeRich(o.level || "0")}</>**`,
+                `${o.rank ? `<#b5bac1>RANK</> **#${escapeRich(o.rank)}**   ` : ""}<${tag}>LEVEL</> **<${tag}>${escapeRich(o.level || "0")}</>**`,
                 270,
                 40,
                 624,
@@ -1996,8 +2202,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
     }),
     defineFunction({
       name: "$welcomeCard",
-      args: [arg.string().rest()],
-      run: (ctx, opts) => {
+      args: [arg.string().optional().rest()],
+      run: (ctx, opts = []) => {
         const fn = "$welcomeCard"
         const o = named(fn, opts, [
           "user",
@@ -2054,8 +2260,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
     }),
     defineFunction({
       name: "$profileCard",
-      args: [arg.string().rest()],
-      run: (ctx, opts) => {
+      args: [arg.string().optional().rest()],
+      run: (ctx, opts = []) => {
         const fn = "$profileCard"
         const o = named(fn, opts, [
           "user",
