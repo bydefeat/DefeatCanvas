@@ -230,4 +230,4 @@ bun run build && bun run smoke   # dist on Node (deno run -A test/smoke.mjs for 
 
 ## License
 
-See [LICENSE](LICENSE).
+[LGPL-3.0-or-later](LICENSE): the GNU Lesser General Public License, version 3 or (at your option) any later version. It adds permissions to the GNU General Public License version 3, in [COPYING](COPYING).
