@@ -2517,7 +2517,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
 
 export function defeatCanvas(options: CanvasOptions = {}): Extension & { engine: CanvasEngine } {
   const engine = new CanvasEngine(options)
-  return { engine, ...defineExtension({ name: "@bydefeat/canvas", functions: functions(engine) }) }
+  return { engine, ...defineExtension({ name: "@bydefeat/defeat.canvas", functions: functions(engine) }) }
 }
 
 /** The extension's functions for tools such as the language server. Bots use defeatCanvas(). */

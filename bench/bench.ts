@@ -27,7 +27,7 @@ const bench = (name: string, n: number, fn: () => unknown) => {
   )
 }
 
-console.log(`@bydefeat/canvas on ${"Bun" in globalThis ? `Bun ${Bun.version}` : `Node ${process.version}`}`)
+console.log(`@bydefeat/defeat.canvas on ${"Bun" in globalThis ? `Bun ${Bun.version}` : `Node ${process.version}`}`)
 const exec = (p: typeof draw) => {
   const out = run(p, { data: { client, container: new Container(), args: [] } })
   if (out instanceof Promise) throw new Error("rank card render should be synchronous once the avatar is cached")

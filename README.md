@@ -1,4 +1,4 @@
-# @bydefeat/canvas
+# @bydefeat/defeat.canvas
 
 The official image extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
 
@@ -14,14 +14,14 @@ The official image extension for [DefeatScript](https://github.com/bydefeat/Defe
 ## Install
 
 ```sh
-bun add @bydefeat/canvas
+bun add @bydefeat/defeat.canvas
 ```
 
 ## Quick start
 
 ```ts
 import { DefeatClient } from "@bydefeat/defeatscript"
-import { defeatCanvas } from "@bydefeat/canvas"
+import { defeatCanvas } from "@bydefeat/defeat.canvas"
 
 const client = new DefeatClient({
   token: process.env.TOKEN!,
