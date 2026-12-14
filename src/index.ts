@@ -349,8 +349,10 @@ export class CanvasEngine {
     }
     if (/^\s*(<svg|<\?xml)/i.test(src)) return Buffer.from(src)
     if (/^\d{15,21}$/.test(src))
-      return then(this.user(ctx, src), (u) => fetchBytes(this.avatarURL(src, u ?? undefined), limits, image))
-    if (/^https?:\/\//i.test(src)) return fetchBytes(src, limits, image)
+      return then(this.user(ctx, src), (u) =>
+        fetchBytes(this.avatarURL(src, u ?? undefined), limits, image, ctx.env.net),
+      )
+    if (/^https?:\/\//i.test(src)) return fetchBytes(src, limits, image, ctx.env.net)
     return this.file(ctx, src)
   }
 
@@ -1389,7 +1391,12 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       run: (ctx, src, family) =>
         then(
           /^https?:\/\//i.test(src)
-            ? fetchBytes(src, { timeout: e.options.fetchTimeout, maxBytes: e.options.maxImageBytes })
+            ? fetchBytes(
+                src,
+                { timeout: e.options.fetchTimeout, maxBytes: e.options.maxImageBytes },
+                undefined,
+                ctx.env.net,
+              )
             : /^data:/i.test(src)
               ? e.bytes(ctx, src)
               : e.file(ctx, src),

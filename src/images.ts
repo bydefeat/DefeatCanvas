@@ -1,4 +1,4 @@
-import { DefeatError } from "@bydefeat/defeatscript"
+import { DefeatError, defaultNet, guardedFetch, type NetPolicy } from "@bydefeat/defeatscript"
 
 export class LRU<V> {
   private readonly map = new Map<string, { value: V; size: number; expires: number }>()
@@ -98,19 +98,24 @@ export interface FetchLimits {
   maxBytes: number
 }
 
+/**
+ * Fetches an image or font through DefeatScript's network policy: private and local addresses are refused
+ * (unless the client allows them), and every redirect hop is checked again, so a script cannot use the
+ * canvas to reach the bot's own network.
+ */
 export const fetchBytes = async (
   url: string,
   limits: FetchLimits,
   accept?: (type: string) => boolean,
+  net: NetPolicy = defaultNet,
 ): Promise<Uint8Array> => {
   if (!/^https?:\/\//i.test(url)) throw new DefeatError(`Only http(s) URLs can be fetched, got "${url}"`)
-  const res = await fetch(url, { signal: AbortSignal.timeout(limits.timeout), redirect: "follow" }).catch(
-    (e: Error) => {
-      throw new DefeatError(
-        e.name === "TimeoutError" ? `Fetching ${url} timed out` : `Could not fetch ${url}: ${e.message}`,
-      )
-    },
-  )
+  const res = await guardedFetch(url, {}, { ...net, timeout: limits.timeout }).catch((e: Error) => {
+    if (e instanceof DefeatError) throw e
+    throw new DefeatError(
+      e.name === "TimeoutError" ? `Fetching ${url} timed out` : `Could not fetch ${url}: ${e.message}`,
+    )
+  })
   if (!res.ok) throw new DefeatError(`Fetching ${url} failed with status ${res.status}`)
   const type = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? ""
   if (accept && type && !accept(type)) {

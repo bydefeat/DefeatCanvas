@@ -82,7 +82,11 @@ const setup = (options: CanvasOptions = {}, allowUnsafe = false) => {
   let container = new Container()
   const exec = (code: string) => {
     container = new Container()
-    return run(compile(code, client.registry, { allowUnsafe }), { data: { client, container, message: MSG, args: [] } })
+    // the test server is on localhost, which the default network policy refuses
+    return run(compile(code, client.registry, { allowUnsafe }), {
+      data: { client, container, message: MSG, args: [] },
+      net: { allowPrivate: true },
+    })
   }
   return { ext, client, exec, files: () => container.files }
 }
@@ -318,6 +322,22 @@ describe("drawing", () => {
 })
 
 describe("images", () => {
+  test("the default network policy keeps scripts off private and local addresses", async () => {
+    const { client } = setup()
+    const strict = (code: string) =>
+      run(compile(code, client.registry), { data: { client, container: new Container(), message: MSG, args: [] } })
+    const before = hits.get("/red.png") ?? 0
+    await expect(Promise.resolve().then(() => strict(`$loadImage[${base}/red.png]`))).rejects.toThrow(/private|local/i)
+    await expect(Promise.resolve().then(() => strict(`$registerFont[${base}/font.ttf;X]`))).rejects.toThrow(
+      /private|local/i,
+    )
+    await expect(
+      Promise.resolve().then(() => strict("$loadImage[http://169.254.169.254/latest/meta-data/]")),
+    ).rejects.toThrow(/private|local/i)
+    // refused before any request was made
+    expect(hits.get("/red.png") ?? 0).toBe(before)
+  })
+
   test("draws data URIs, canvases and SVG with fit modes and radius", () => {
     const uri = `data:image/png\\;base64,${Buffer.from(png(10, 20, "#00ff00")).toString("base64")}`
     expect(px(`$createCanvas[a;20;20]$drawImage[${uri};0;0;20;20;;contain]`, [10, 10], [1, 10])).toBe(
