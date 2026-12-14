@@ -323,7 +323,7 @@ describe("drawing", () => {
 
 describe("images", () => {
   test("the default network policy keeps scripts off private and local addresses", async () => {
-    const { client } = setup()
+    const { client } = setup({ cdn: "https://cdn.discordapp.com" })
     const strict = (code: string) =>
       run(compile(code, client.registry), { data: { client, container: new Container(), message: MSG, args: [] } })
     const before = hits.get("/red.png") ?? 0
@@ -336,6 +336,28 @@ describe("images", () => {
     ).rejects.toThrow(/private|local/i)
     // refused before any request was made
     expect(hits.get("/red.png") ?? 0).toBe(before)
+  })
+
+  test("an image cached by a run that may reach private hosts is not handed to one that may not", async () => {
+    const { client, exec } = setup({ cdn: "https://cdn.discordapp.com" })
+    const strict = (code: string) =>
+      run(compile(code, client.registry), { data: { client, container: new Container(), message: MSG, args: [] } })
+    expect(await exec(`$loadImage[${base}/red.png;r]$imageSize[r]`)).toBe(`{"width":10,"height":10}`)
+    await expect(Promise.resolve().then(() => strict(`$loadImage[${base}/red.png]`))).rejects.toThrow(/private|local/i)
+  })
+
+  test("the owner's configured cdn may be a private address; the network limit caps image size", async () => {
+    // cdn: base (localhost) is the owner's choice, so avatars load under the strict default policy
+    const { client } = setup()
+    const strict = (code: string, net = {}) =>
+      run(compile(code, client.registry), {
+        data: { client, container: new Container(), message: MSG, args: [] },
+        net,
+      })
+    expect(await strict(`$loadImage[${MSG.author.id};a]$imageSize[a]`)).toBe(`{"width":10,"height":10}`)
+    await expect(
+      Promise.resolve().then(() => strict(`$loadImage[${base}/big;b]`, { allowPrivate: true, maxBytes: 1000 })),
+    ).rejects.toThrow(/larger than 1000/)
   })
 
   test("draws data URIs, canvases and SVG with fit modes and radius", () => {
@@ -380,8 +402,9 @@ describe("images", () => {
 
   test("resolves Discord user IDs to avatars", async () => {
     const { exec } = setup()
+    const before = hits.get("/avatars/175928847299117063/abc.png") ?? 0
     expect(await exec(`$createCanvas[a;10;10]$drawImage[${MSG.author.id};0;0]$getPixel[5;5]`)).toBe("#ff0000")
-    expect(hits.get("/avatars/175928847299117063/abc.png")).toBe(1)
+    expect(hits.get("/avatars/175928847299117063/abc.png")).toBe(before + 1)
   })
 
   test("local files need the assets folder or allowUnsafe", async () => {

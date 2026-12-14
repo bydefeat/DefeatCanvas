@@ -12,6 +12,7 @@ import {
   type Extension,
   type FunctionDef,
   type MaybePromise,
+  type NetPolicy,
   then,
   type Value,
 } from "@bydefeat/defeatscript"
@@ -335,8 +336,43 @@ export class CanvasEngine {
       : `${this.options.cdn}/embed/avatars/${Number((BigInt(id) >> 22n) % 6n)}.png`
   }
 
+  /**
+   * Whether a URL is under one the bot owner configured (cdn, emoji): those are fetched even from a
+   * private address, so a self-hosted mirror works. Scripts' own URLs follow the client's network policy.
+   */
+  trusted(url: string): boolean {
+    const bases = [this.options.cdn, this.options.emoji ? this.options.emoji.split("{code}")[0] : undefined]
+    try {
+      const u = new URL(url)
+      return bases.some((b) => {
+        if (!b) return false
+        const base = new URL(b)
+        return u.origin === base.origin && u.pathname.startsWith(base.pathname)
+      })
+    } catch {
+      return false
+    }
+  }
+
+  /** The network policy for one URL: the run's, private addresses allowed for the owner's own bases. */
+  netFor(ctx: Ctx, url: string): NetPolicy {
+    return this.trusted(url) ? { ...ctx.env.net, allowPrivate: true } : ctx.env.net
+  }
+
+  /**
+   * The cache key of a source. A URL fetched under a policy that allows private addresses is kept apart
+   * from the same URL under one that does not, so a cached image never skips the check of a stricter run.
+   */
+  cacheKey(ctx: Ctx, src: string): string {
+    return /^https?:\/\//i.test(src) && ctx.env.net.allowPrivate ? `private:${src}` : src
+  }
+
   bytes(ctx: Ctx, src: string): MaybePromise<Uint8Array> {
-    const limits = { timeout: this.options.fetchTimeout, maxBytes: this.options.maxImageBytes }
+    // the smaller of the canvas's own limit and the client's network policy
+    const limits = {
+      timeout: this.options.fetchTimeout,
+      maxBytes: Math.min(this.options.maxImageBytes, ctx.env.net.maxBytes),
+    }
     const image = (t: string) => t.startsWith("image/") || t === "application/octet-stream"
     if (/^data:/i.test(src)) {
       const comma = src.indexOf(",")
@@ -349,10 +385,13 @@ export class CanvasEngine {
     }
     if (/^\s*(<svg|<\?xml)/i.test(src)) return Buffer.from(src)
     if (/^\d{15,21}$/.test(src))
-      return then(this.user(ctx, src), (u) =>
-        fetchBytes(this.avatarURL(src, u ?? undefined), limits, image, ctx.env.net),
-      )
-    if (/^https?:\/\//i.test(src)) return fetchBytes(src, limits, image, ctx.env.net)
+      return then(this.user(ctx, src), (u) => {
+        const url = this.avatarURL(src, u ?? undefined)
+        return fetchBytes(url, limits, image, this.netFor(ctx, url))
+      })
+    // fetches are shared by every run waiting on the same image (once), so no one run's signal ends them:
+    // the policy's timeout bounds them instead
+    if (/^https?:\/\//i.test(src)) return fetchBytes(src, limits, image, this.netFor(ctx, src))
     return this.file(ctx, src)
   }
 
@@ -389,16 +428,17 @@ export class CanvasEngine {
 
   gif(ctx: Ctx, src: string): MaybePromise<DecodedGif> {
     const key = this.run(ctx).aliases.get(src) ?? src
-    const hit = this.gifs.get(key)
+    const cached = this.cacheKey(ctx, key)
+    const hit = this.gifs.get(cached)
     if (hit) return hit
-    return this.once(`gif:${key}`, () =>
+    return this.once(`gif:${cached}`, () =>
       then(this.bytes(ctx, key), (b) => {
         const info = probeSize(b)
         if (info?.type !== "gif") throw new DefeatError(`${key.slice(0, 80)} is not a GIF`)
         if (info.width * info.height > this.options.maxImagePixels) throw new DefeatError("GIF is too large")
         const budget = Math.max(1, Math.floor(this.options.cacheBytes / (info.width * info.height * 4 || 1)))
         const g = decodeGif(b, Math.min(this.options.maxFrames, budget))
-        this.gifs.set(key, g, g.width * g.height * 4 * g.frames.length)
+        this.gifs.set(cached, g, g.width * g.height * 4 * g.frames.length)
         return g
       }),
     )
@@ -420,12 +460,13 @@ export class CanvasEngine {
         c.getContext("2d").putImageData(id, 0, 0)
         return c
       })
-    const hit = this.images.get(src)
+    const key = this.cacheKey(ctx, src)
+    const hit = this.images.get(key)
     if (hit) return hit
-    return this.once(src, () =>
+    return this.once(key, () =>
       then(this.bytes(ctx, src), (b) => {
         const img = this.decode(b, src.length > 80 ? `${src.slice(0, 80)}...` : src)
-        this.images.set(src, img, img.width * img.height * 4)
+        this.images.set(key, img, img.width * img.height * 4)
         return img
       }),
     )
@@ -1393,9 +1434,9 @@ export function functions(e: CanvasEngine): FunctionDef[] {
           /^https?:\/\//i.test(src)
             ? fetchBytes(
                 src,
-                { timeout: e.options.fetchTimeout, maxBytes: e.options.maxImageBytes },
+                { timeout: e.options.fetchTimeout, maxBytes: Math.min(e.options.maxImageBytes, ctx.env.net.maxBytes) },
                 undefined,
-                ctx.env.net,
+                e.netFor(ctx, src),
               )
             : /^data:/i.test(src)
               ? e.bytes(ctx, src)
