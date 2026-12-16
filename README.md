@@ -1,6 +1,18 @@
-# @bydefeat/defeat.canvas
+<p align="center">
+  <img src=".github/icon.svg" alt="DefeatCanvas" width="128" height="128">
+</p>
 
-The official image extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
+<h1 align="center">@bydefeat/defeat.canvas</h1>
+
+<p align="center">
+  The official image extension for <a href="https://github.com/bydefeat/DefeatScript">DefeatScript</a>.
+</p>
+
+<p align="center">
+  <a href="https://docs.defeat.vn/defeat-canvas">Documentation</a> ·
+  <a href="https://www.npmjs.com/package/@bydefeat/defeat.canvas">npm</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 - One-call cards: `$rankCard`, `$welcomeCard`, `$profileCard`, plus `$progressBar`, `$avatarCircle` and `$textBox`.
 - A current canvas: after `$createCanvas` every drawing call targets it, so you never repeat the canvas name.
@@ -45,7 +57,7 @@ The cards default to the user of the current message or event: their avatar and 
 
 Drawing by hand:
 
-```
+```nginx
 $createCanvas[card;800;300;linear-gradient(135deg, #5865f2, #eb459e)]
 $avatarCircle[$authorID;40;50;200;6;white]
 $textBox[**$username** <#ffd166>Lv. 12</>;270;60;490;size=48;fit=true;maxLines=1;color=white]
@@ -159,7 +171,7 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 
 Animated avatar example (`$userAvatar` returns a GIF URL for animated avatars):
 
-```
+```nginx
 $let[url;$userAvatar]
 $createCanvas[a;128;128]
 $loop[$gifInfo[$get[url];frames];$clearCanvas$drawImage[frame:$sub[$get[i];1]:$get[url];0;0;128;128;circle]$addFrame[$gifFrameDelay[$get[url];$sub[$get[i];1]]];i;true]
@@ -173,7 +185,7 @@ $attachGif[avatar.gif]
 | `$layout[row\|column;area;gap;name=size...?]` | `area` is `x y w h`, a box name, or empty for the canvas; sizes are px, `%`, `Nfr` (`0fr` is zero) or nothing (`1fr`) |
 | `$box[name;x\|y\|width\|height\|centerX\|centerY\|right\|bottom?]` | |
 
-```
+```nginx
 $layout[row;20 20 760 260;20;avatar=220;info]
 $layout[column;info;10;name=1fr;bar=40]
 $avatarCircle[$authorID;$box[avatar;x];$box[avatar;y];220]
