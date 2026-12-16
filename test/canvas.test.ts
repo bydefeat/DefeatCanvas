@@ -83,7 +83,6 @@ const setup = (options: CanvasOptions = {}, allowUnsafe = false) => {
   let container = new Container()
   const exec = (code: string) => {
     container = new Container()
-    // the test server is on localhost, which the default network policy refuses
     return run(compile(code, client.registry, { allowUnsafe }), {
       data: { client, container, message: MSG, args: [] },
       net: { allowPrivate: true },
@@ -92,10 +91,6 @@ const setup = (options: CanvasOptions = {}, allowUnsafe = false) => {
   return { ext, client, exec, files: () => container.files }
 }
 
-/**
- * Copies of DejaVu Sans (font.ttf) and DejaVu Sans Bold (bold.ttf) whose own family name is `family`
- * (11 characters, as "DejaVu Sans"), in a new folder; undefined without the system fonts.
- */
 const renamedFont = (family: string) => {
   const files = { "font.ttf": "DejaVuSans.ttf", "bold.ttf": "DejaVuSans-Bold.ttf" }
   const from = (f: string) => `/usr/share/fonts/truetype/dejavu/${f}`
@@ -357,8 +352,18 @@ describe("images", () => {
     await expect(
       Promise.resolve().then(() => strict("$loadImage[http://169.254.169.254/latest/meta-data/]")),
     ).rejects.toThrow(/private|local/i)
-    // refused before any request was made
     expect(hits.get("/red.png") ?? 0).toBe(before)
+  })
+
+  test("$dominantColor gives an image's most common colour", async () => {
+    const { exec } = setup()
+    expect(await exec(`$dominantColor[${base}/red.png]`)).toBe("#ff0000")
+    expect(await exec("$createCanvas[d;10;10;#3366ff]$drawRect[0;0;3;3;#ff0000]$dominantColor[canvas:d;rgb]")).toBe(
+      "rgb(51, 102, 255)",
+    )
+    await expect(Promise.resolve().then(() => exec("$createCanvas[e;4;4]$dominantColor[canvas:e]"))).rejects.toThrow(
+      /no opaque/,
+    )
   })
 
   test("an image cached by a run that may reach private hosts is not handed to one that may not", async () => {
@@ -370,7 +375,6 @@ describe("images", () => {
   })
 
   test("the owner's configured cdn may be a private address; the network limit caps image size", async () => {
-    // cdn: base (localhost) is the owner's choice, so avatars load under the strict default policy
     const { client } = setup()
     const strict = (code: string, net = {}) =>
       run(compile(code, client.registry), {
@@ -593,7 +597,6 @@ describe("builders", () => {
 })
 
 describe("review fixes", () => {
-  // GIF89a, 1x1 screen, no global table, one image descriptor with the given size and LZW minimum code size
   const tinyGif = (w: number, h: number, minSize: number) =>
     new Uint8Array([
       ...[0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
@@ -825,8 +828,6 @@ describe("security review", () => {
 
   test("a JPEG marker without a length cannot hide the real frame size (decompression bomb)", () => {
     const real = jpeg(2000, 2000)
-    // SOI, TEM (no length): a parser that reads a length after it jumps 0xFFE1 bytes ahead, onto a fake
-    // 16x16 SOF inside the APP1 payload that libjpeg skips; the real 2000x2000 SOF follows
     const app1 = new Uint8Array(2 + 0xffff)
     app1.set([0xff, 0xe1, 0xff, 0xff])
     app1.set(sof(16, 16), 65509 - 4)
@@ -852,14 +853,11 @@ describe("security review", () => {
   test("JPEG markers are read as libjpeg reads them; two frame headers are refused", () => {
     const real = jpeg(30, 20)
     expect(probeSize(real)).toEqual({ type: "jpeg", width: 30, height: 20 })
-    // fill bytes, TEM and RST before the first segment
     const filled = concat([0xff, 0xd8, 0xff, 0xff, 0x01, 0xff, 0xd3], real.subarray(2))
     expect(probeSize(filled)).toEqual({ type: "jpeg", width: 30, height: 20 })
-    // a second SOF, before the scan or after the entropy-coded data
     const sos = real.findIndex((v, i) => v === 0xff && real[i + 1] === 0xda)
     expect(probeSize(concat(real.subarray(0, sos), sof(16, 16), real.subarray(sos)))).toBeUndefined()
     expect(probeSize(concat(real.subarray(0, -2), sof(16, 16), [0xff, 0xd9]))).toBeUndefined()
-    // bytes where a marker belongs, a second SOI
     expect(probeSize(concat([0xff, 0xd8, 0x00], real.subarray(2)))).toBeUndefined()
     expect(probeSize(concat([0xff, 0xd8, 0xff, 0xd8], real.subarray(2)))).toBeUndefined()
   })
@@ -877,7 +875,6 @@ describe("security review", () => {
     expect(errors).toEqual([])
     await go("$createCanvas[a;10;10]$createCanvas[b;10;10]$async[$createCanvas[c;10;10]]$wait[20ms]")
     expect(String(errors[0])).toMatch(/limit is/)
-    // another run starts from nothing
     expect(await go("$canvasExists[a]")).toBe("false")
   })
 
@@ -890,7 +887,6 @@ describe("security review", () => {
     for (const code of ["$useCanvas[k]", "$createCanvas[a;10;10]$drawImage[canvas:k;0;0]", "$deleteCanvas[k]"])
       expect(() => as("B", () => exec(code))).toThrow(/No canvas named "k"/)
     expect(as("A", () => exec("$useCanvas[k]$getPixel[1;1]"))).toBe("#ff0000")
-    // a kept canvas the run uses counts in its budget, and must still fit in keepBytes when it grows
     expect(() => as("A", () => exec("$useCanvas[k]$createCanvas[a;10;10]$createCanvas[b;10;10]"))).toThrow(/limit/)
     expect(() => as("A", () => exec("$useCanvas[k]$addFrame"))).toThrow(/too large to keep/)
     expect(() => as("A", () => exec("$useCanvas[k]$resizeCanvas[12;12]"))).toThrow(/too large to keep/)
@@ -908,7 +904,6 @@ describe("security review", () => {
     expect(() => withTenant({ guild: "B" }, () => exec("$registerFont[font.ttf;Guild A Family]"))).toThrow(
       /already exists/,
     )
-    // the file's own family ("Canvas IntB") is guild A's now: another face for it is refused, and removed
     await expect(
       Promise.resolve().then(() => withTenant({ guild: "B" }, () => exec("$registerFont[bold.ttf;Guild B Family]"))),
     ).rejects.toThrow(/own family "Canvas IntB"/)
@@ -930,18 +925,14 @@ describe("security review", () => {
     const bot = `${base}/embed/avatars/0.png`
     await as("A", () => exec(`$loadImage[${red}]$gifInfo[${base}/anim.gif;frames]`))
     await as("C", () => exec(`$loadImage[${own}]`))
-    // a load outside the sandbox (the bot's) holds its entry too
     await exec(`$loadImage[${bot}]`)
     await as("A", () => exec(`$loadImage[${bot}]`))
     expect([images.count, gifs.count]).toEqual([3, 1])
-    // B loaded nothing: its clear and its deletes leave the others' entries alone
     await as("B", () => exec("$clearImageCache"))
     expect(await as("B", () => exec(`$deleteImage[${own}]`))).toBe("false")
     expect(await as("B", () => exec(`$deleteImage[${red}]`))).toBe("false")
     expect([images.count, gifs.count]).toEqual([3, 1])
-    // a cache hit holds the entry as a load does
     await as("B", () => exec(`$loadImage[${red}]`))
-    // A drops its holds: the GIF only A loaded goes, red stays for B and the bot's image for the bot
     expect(await as("A", () => exec(`$deleteImage[${bot}]`))).toBe("true")
     await as("A", () => exec("$clearImageCache"))
     expect([images.count, gifs.count]).toEqual([3, 0])
@@ -949,7 +940,6 @@ describe("security review", () => {
     expect(await as("B", () => exec(`$deleteImage[${red}]`))).toBe("true")
     expect(await as("C", () => exec(`$deleteImage[${own}]`))).toBe("true")
     expect(images.count).toBe(1)
-    // outside a sandbox the caches are the bot's, cleared as a whole
     await as("A", () => exec(`$loadImage[${red}]`))
     expect(images.count).toBe(2)
     exec("$clearImageCache")
@@ -962,7 +952,6 @@ describe("security review", () => {
     if (!dir || !botDir) return
     const { exec } = setup({ assets: dir })
     await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Hidden Family A]"))
-    // the bot's own fonts (another engine of the process) are everyone's
     await setup({ assets: botDir }).exec("$registerFont[font.ttf;Bot Family Z]")
     const as = (guild: string, code: string) => withTenant({ guild }, () => exec(code)) as string
     const families = (guild?: string) =>
@@ -1005,7 +994,6 @@ describe("security review", () => {
     const uses = [
       "$createCanvas[a;10;10]$font[20px Hidden Family E]",
       "$createCanvas[a;10;10]$font[bold 20px 'hidden  family e', serif]",
-      // the file's own family is guild A's too
       "$createCanvas[a;10;10]$font[20px Canvas IntE]",
       "$createCanvas[a;10;10]$drawText[x;0;9;red;20px Hidden Family E]",
       "$measureText[x;20px sans-serif, Hidden Family E]",
@@ -1015,14 +1003,12 @@ describe("security review", () => {
       `$imageSize[${svg("x, hidden&#32;family&#x20;e")}]`,
       `$lottieInfo[${lottie};width]`,
     ]
-    // guild A draws with its own font; the SVG it loads is then cached, and checked again for B
     for (const code of uses) await as("A", () => exec(code))
     for (const code of uses)
       await expect(Promise.resolve().then(() => as("B", () => exec(code)))).rejects.toThrow(
         /Font family "(hidden +family e|canvas inte)" is not available here/i,
       )
     expect(() => as("B", () => ext.engine.measure("x", "20px Hidden Family E"))).toThrow(/not available here/)
-    // B's own and the system's fonts, an unknown family and an SVG without that family work as before
     expect(
       await as("B", () =>
         exec(
@@ -1030,7 +1016,6 @@ describe("security review", () => {
         ),
       ),
     ).toMatch(/^[\d.]+-20$/)
-    // outside a sandbox nothing changes
     for (const code of uses) await exec(code)
   })
 
@@ -1051,16 +1036,13 @@ describe("security review", () => {
     const { exec } = setup({ maxImagePixels: 1000 * 1000 })
     const size = (b: Uint8Array) => exec(`$imageSize[data:image/avif\\;base64,${b64(b)}]`)
     expect(size(real)).toBe('{"width":300,"height":200}')
-    // a decompression bomb: the header is read before Skia decodes it
     expect(() => size(patch(real, ispe + 8, 5000, 5000))).toThrow(/too large \(5000x5000\)/)
-    // no ispe, a zero one, or a box running past its parent: no size, not decoded
     const renamed = real.slice()
     renamed.set(Buffer.from("free"), ispe)
     for (const b of [renamed, patch(real, ispe + 8, 0, 200), patch(real, ispe - 4, 0xffff)]) {
       expect(probeSize(b)).toEqual({ type: "avif", width: 0, height: 0 })
       expect(() => size(b)).toThrow(/cannot be read from its header/)
     }
-    // a second ispe (a thumbnail, another item) cannot hide a larger image: the largest sides are the size
     const ipco = Buffer.from(real).indexOf("ipco") - 4
     const ipcoEnd = ipco + new DataView(real.buffer).getUint32(ipco)
     const extra = patch(new Uint8Array(20), 0, 20, 0x69737065, 0, 40, 6000)
@@ -1071,7 +1053,6 @@ describe("security review", () => {
     }
     expect(probeSize(two)).toEqual({ type: "avif", width: 300, height: 6000 })
     expect(() => size(two)).toThrow(/too large \(300x6000\)/)
-    // the brand may be a compatible one; a HEIF that is not AVIF is not supported
     const mif1 = real.slice()
     mif1.set(Buffer.from("mif1"), 8)
     expect(probeSize(mif1)?.width).toBe(300)
@@ -1079,7 +1060,6 @@ describe("security review", () => {
     heic.set(Buffer.from("heic"), 8)
     for (let p = 16; p < 32; p += 4) heic.set(Buffer.from("heic"), p)
     expect(probeSize(heic)).toBeUndefined()
-    // formats Skia decodes but whose size is not read here (BMP), and WebP chunks it does not know
     const bmp = new Uint8Array(54 + 4 * 2 * 2)
     bmp.set([0x42, 0x4d])
     new DataView(bmp.buffer).setUint32(14, 40, true)

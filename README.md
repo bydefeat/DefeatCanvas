@@ -165,6 +165,7 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | images must be embedded as base64 `data:image/...` URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references and other data URIs are refused |
 | `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | `$getPixels` returns at most 1,000,000 items (`rgba` is 4 per pixel) |
 | `$parseColor[colour;hex\|hexa\|rgb\|rgba\|hsl\|int\|array?]` (`$convertColor`) `$isColor` `$hexToRgb` `$hexToRgba` `$rgbToHex` `$rgbaToHex` | |
+| `$dominantColor[source;format?]` | the most common colour of an image, `hex` by default or any `$parseColor` format |
 
 ### GIF
 

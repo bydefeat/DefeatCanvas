@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- `$dominantColor[source;format?]`: the most common colour of an image (a URL, a user ID for their avatar, `canvas:name` or any other image source), as `hex` by default or any `$parseColor` format. Mostly transparent pixels are left out.
+
 ## 1.0.1
 
 - License: GNU LGPL 3.0 or later (was LGPL 2.1). `LICENSE` holds the LGPL 3.0 and `COPYING` the GPL 3.0 it builds on.
