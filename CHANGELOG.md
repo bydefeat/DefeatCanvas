@@ -3,6 +3,7 @@
 ## 1.1.0
 
 - `$dominantColor[source;format?]`: the most common colour of an image (a URL, a user ID for their avatar, `canvas:name` or any other image source), as `hex` by default or any `$parseColor` format. Mostly transparent pixels are left out.
+- `$parseColor` (`$convertColor`), `$isColor`, `$hexToRgb`, `$hexToRgba`, `$rgbToHex` and `$rgbaToHex` moved to DefeatScript's core, which now needs to be 1.1.0 or later. Drawing functions still take CSS colour names; these functions take Discord's.
 
 ## 1.0.1
 

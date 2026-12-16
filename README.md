@@ -164,7 +164,6 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$progressBar[x;y;w;h;value;max?;color?;background?;radius?;horizontal\|vertical?]` | `background=none` to skip |
 | `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | images must be embedded as base64 `data:image/...` URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references and other data URIs are refused |
 | `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | `$getPixels` returns at most 1,000,000 items (`rgba` is 4 per pixel) |
-| `$parseColor[colour;hex\|hexa\|rgb\|rgba\|hsl\|int\|array?]` (`$convertColor`) `$isColor` `$hexToRgb` `$hexToRgba` `$rgbToHex` `$rgbaToHex` | |
 | `$dominantColor[source;format?]` | the most common colour of an image, `hex` by default or any `$parseColor` format |
 
 ### GIF
@@ -234,7 +233,7 @@ All take optional `key=value` options (`$rankCard` alone draws the author's card
 | GIF decoder (decoder objects, read next frame, options) | `$gifInfo` `$gifFrameDelay` `frame:N:source` | random access to fully composited frames |
 | NeuQuant / colour maps | handled inside the GIF encoder | nothing to manage |
 | Lottie | `$drawLottie` `$lottieInfo` | |
-| hex/rgb conversions | `$parseColor` + the same four helpers | names, hsl, Discord ints, invalid input is an error |
+| hex/rgb conversions | DefeatScript's `$convertColor`, `$mixColors`, `$lighten`, `$darken` and the hex/rgb/hsl helpers | in the core since DefeatScript 1.1.0 |
 | getPixels | `$getPixel` `$getPixels` | single-pixel read in any colour format |
 
 ## Development

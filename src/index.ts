@@ -2047,19 +2047,6 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       }),
       "$putPixels",
     ),
-    ...alias(
-      defineFunction({
-        name: "$parseColor",
-        args: [arg.string(), arg.enum(COLOR_FORMATS).optional()],
-        run: (_ctx, c, format) => formatColor(c, (format ?? "hex") as (typeof COLOR_FORMATS)[number]) as Value,
-      }),
-      "$convertColor",
-    ),
-    defineFunction({ name: "$isColor", args: [arg.string()], run: (_ctx, c) => isColor(c) }),
-    defineFunction({ name: "$hexToRgb", args: [arg.string()], run: (_ctx, c) => formatColor(c, "rgb") as string }),
-    defineFunction({ name: "$hexToRgba", args: [arg.string()], run: (_ctx, c) => formatColor(c, "rgba") as string }),
-    defineFunction({ name: "$rgbToHex", args: [arg.string()], run: (_ctx, c) => formatColor(c, "hex") as string }),
-    defineFunction({ name: "$rgbaToHex", args: [arg.string()], run: (_ctx, c) => formatColor(c, "hexa") as string }),
 
     defineFunction({
       name: "$addFrame",
