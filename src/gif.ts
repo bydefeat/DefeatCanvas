@@ -131,10 +131,8 @@ export const decodeGif = (buf: Uint8Array, maxFrames = Number.POSITIVE_INFINITY)
     const f = buf[pos + 8] as number
     pos += 9
     const palette = f & 0x80 ? table(2 << (f & 7)) : global
-    // only the screen size is checked against the pixel limit, a frame may not be larger than it
     if (w * h > width * height) throw new Error("Corrupt GIF: frame larger than the image")
     const minSize = buf[pos++] as number
-    // the code table has 4096 entries, a larger minimum code size would also loop 2^minSize times per frame
     if (minSize < 1 || minSize > 11) throw new Error(`Corrupt GIF: LZW code size ${minSize}`)
     const indices = lzw(blocks(), minSize, w * h)
     const before = disposal === 3 ? canvas.slice() : undefined

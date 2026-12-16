@@ -48,14 +48,9 @@ export const emojiCode = (emoji: string): string =>
     .filter((c) => c !== "fe0f" || emoji.includes("‍"))
     .join("-")
 
-/**
- * Whether a tag can be a colour: a name, #hex or a function such as rgb(...). Discord colour numbers and
- * bare hex are colours elsewhere, but as tags they would turn text like "<100>" into markup.
- */
 const colorTag = (s: string): boolean =>
   /^(#[0-9a-f]+|[a-z]+|[a-z-]+\(.*\))$/i.test(s) && !/^(0x)?[0-9a-f]{6}$/i.test(s)
 
-/** Escapes the characters parseRich treats as markup, for text that must be drawn as it is (user names). */
 export const escapeRich = (s: string): string => s.replace(/[\\*<]/g, "\\$&")
 
 export const parseRich = (
@@ -80,7 +75,6 @@ export const parseRich = (
       i += 2
       continue
     }
-    // before "*": the keycap emoji *️⃣ starts with an asterisk that is not markup
     EMOJI.lastIndex = i
     const emoji = EMOJI.exec(input)
     if (emoji && !/^[0-9#*]$/.test(emoji[0])) {
@@ -164,7 +158,6 @@ const widthOf = (line: Piece[]) => {
 
 const breakChars = (p: Piece, room: number, max: number, measure: Measure): Piece[] => {
   const out: Piece[] = []
-  // code unit offsets of the code points, so a chunk never splits a surrogate pair
   const at: number[] = []
   for (let i = 0; i < p.text.length; i += (p.text.codePointAt(i) ?? 0) > 0xffff ? 2 : 1) at.push(i)
   at.push(p.text.length)
@@ -172,8 +165,6 @@ const breakChars = (p: Piece, room: number, max: number, measure: Measure): Piec
   const slice = (a: number, b: number) => p.text.slice(at[a], at[b])
   let limit = room
   for (let start = 0; start < n; limit = max) {
-    // the longest chunk that fits, at least one character: grow exponentially, then binary search, so a
-    // long word costs O(line length x log) measurements instead of one per character
     const fits = (end: number) => measure(slice(start, end), p.font) <= limit
     let good = start + 1
     let bad = n + 1
@@ -223,7 +214,6 @@ const wrap = (items: (Piece | "\n")[], max: number, measure: Measure): Piece[][]
       continue
     }
     if (item.width > max && !item.emoji) {
-      // the word starts on this line only if its first character fits in what is left of it
       let room = line.length ? max - width : max
       if (room < max) {
         const first = String.fromCodePoint(item.text.codePointAt(0) ?? 0)
@@ -246,7 +236,6 @@ const wrap = (items: (Piece | "\n")[], max: number, measure: Measure): Piece[][]
   return lines
 }
 
-/** The longest start of `text` (whole code points) no wider than `room`, found by binary search. */
 const longestFit = (text: string, font: string, room: number, measure: Measure): string => {
   const at: number[] = []
   for (let i = 0; i < text.length; i += (text.codePointAt(i) ?? 0) > 0xffff ? 2 : 1) at.push(i)
@@ -282,7 +271,6 @@ const ellipsize = (line: Piece[], max: number, ellipsis: string, measure: Measur
 const attempt = (spans: Span[], o: LayoutOptions, size: number): Layout => {
   const lh = size * (o.lineHeight ?? 1.2)
   const byHeight = o.maxHeight ? Math.max(1, Math.floor((o.maxHeight + 0.001) / lh)) : Number.POSITIVE_INFINITY
-  // at least one whole line: 0, negative or fractional limits would leave no line to put the ellipsis on
   const maxLines = o.maxLines === undefined ? Number.POSITIVE_INFINITY : Math.max(1, Math.floor(o.maxLines) || 1)
   const limit = Math.min(maxLines, byHeight)
   const items = pieces(spans, o, size)

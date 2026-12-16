@@ -11,8 +11,6 @@ export const parseColor = (input: string): string => {
   const s = input.trim()
   if (/^\d{1,8}$/.test(s) && Number(s) <= 0xffffff) return `#${Number(s).toString(16).padStart(6, "0")}`
   if (/^(0x)?[0-9a-f]{6}$/i.test(s)) return `#${s.slice(-6)}`
-  // an invalid colour leaves fillStyle unchanged: try from two different starting colours, so a colour
-  // that happens to equal one of them (in any spelling: rgb(1,2,3), #010203ff) is still accepted
   const parsed = (start: string) => {
     probe.fillStyle = start
     probe.fillStyle = s
