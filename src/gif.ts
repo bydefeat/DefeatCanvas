@@ -28,7 +28,7 @@ const lzw = (bytes: Uint8Array, minSize: number, pixels: number): Uint8Array => 
   let bits = 0
   let acc = 0
   let o = 0
-  for (let i = 0; i < bytes.length && o < pixels; ) {
+  for (let i = 0; (i < bytes.length || bits >= size) && o < pixels; ) {
     if (bits < size) {
       acc |= (bytes[i++] as number) << bits
       bits += 8
@@ -43,7 +43,7 @@ const lzw = (bytes: Uint8Array, minSize: number, pixels: number): Uint8Array => 
       prev = -1
       continue
     }
-    if (code === end) break
+    if (code === end || code > next || (prev === -1 && code >= clear)) break
     let c = code
     let sp = 0
     if (prev === -1) {

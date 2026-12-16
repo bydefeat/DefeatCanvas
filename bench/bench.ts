@@ -1,6 +1,6 @@
 import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
 import { createCanvas } from "@napi-rs/canvas"
-import { defeatCanvas } from "@/index"
+import { defeatCanvas } from "../src/index.js"
 
 const avatar = createCanvas(256, 256)
 const a = avatar.getContext("2d")

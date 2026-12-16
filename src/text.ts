@@ -40,7 +40,7 @@ export interface Layout {
 }
 
 const EMOJI =
-  /(?:\p{RI}\p{RI}|\p{Extended_Pictographic}(?:️|\p{EMod})?(?:‍\p{Extended_Pictographic}(?:️|\p{EMod})?)*|[#*0-9]️⃣)/uy
+  /(?:\p{RI}\p{RI}|(?:\p{Emoji_Presentation}(?:️|\p{EMod})?|\p{Extended_Pictographic}(?:️|\p{EMod}))(?:‍\p{Extended_Pictographic}(?:️|\p{EMod})?)*|[#*0-9]️⃣)/uy
 
 export const emojiCode = (emoji: string): string =>
   [...emoji]

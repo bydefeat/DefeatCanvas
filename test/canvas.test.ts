@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Container, compile, DefeatClient, run, withTenant } from "@bydefeat/defeatscript"
@@ -18,7 +18,7 @@ import {
   parseColor,
   parseRich,
   probeSize,
-} from "@/index"
+} from "../src/index.js"
 
 const png = (w: number, h: number, color = "#ff0000") => {
   const c = createCanvas(w, h)
@@ -32,11 +32,17 @@ const hits = new Map<string, number>()
 const server = Bun.serve({
   port: 0,
   async fetch(req) {
-    const path = new URL(req.url).pathname
+    const { pathname: path, port } = new URL(req.url)
     hits.set(path, (hits.get(path) ?? 0) + 1)
+    if (path === "/hop/private") return Response.redirect(`http://127.0.0.1:${port}/red.png`, 302)
+    if (path === "/hop/trusted") return Response.redirect(`http://localhost:${port}/red.png`, 302)
+    if (path === "/anim.json")
+      return new Response(JSON.stringify({ v: "5.7.0", fr: 30, ip: 0, op: 30, w: 8, h: 8, layers: [] }), {
+        headers: { "content-type": "application/json" },
+      })
     if (path === "/red.png" || path.startsWith("/avatars/"))
       return new Response(png(10, 10), { headers: { "content-type": "image/png" } })
-    if (path === "/embed/avatars/0.png")
+    if (path.startsWith("/embed/avatars/"))
       return new Response(png(10, 10, "#00ff00"), { headers: { "content-type": "image/png" } })
     if (path === "/html") return new Response("<html></html>", { headers: { "content-type": "text/html" } })
     if (path === "/fake.png") return new Response("not really a png", { headers: { "content-type": "image/png" } })
@@ -91,10 +97,14 @@ const setup = (options: CanvasOptions = {}, allowUnsafe = false) => {
   return { ext, client, exec, files: () => container.files }
 }
 
+const DEJAVU = "/usr/share/fonts/truetype/dejavu"
+const FONT_FILES = { "font.ttf": "DejaVuSans.ttf", "bold.ttf": "DejaVuSans-Bold.ttf" }
+const noDejaVu = !Object.values(FONT_FILES).every((f) => existsSync(`${DEJAVU}/${f}`))
+
 const renamedFont = (family: string) => {
-  const files = { "font.ttf": "DejaVuSans.ttf", "bold.ttf": "DejaVuSans-Bold.ttf" }
-  const from = (f: string) => `/usr/share/fonts/truetype/dejavu/${f}`
-  if (!Object.values(files).every((f) => existsSync(from(f))) || family.length !== 11) return undefined
+  const files = FONT_FILES
+  const from = (f: string) => `${DEJAVU}/${f}`
+  if (family.length !== 11) throw new Error("The family must be as long as DejaVu Sans")
   const dir = mkdtempSync(join(tmpdir(), "canvas-font-"))
   dirs.push(dir)
   for (const [name, file] of Object.entries(files)) {
@@ -698,12 +708,15 @@ describe("limits and markup", () => {
     expect(() => setup({ maxFonts: 0 }).exec("$registerFont[data:font/ttf\\;base64,AAAA;Fresh Family]")).toThrow(
       /At most 0 fonts/,
     )
+  })
+
+  test.skipIf(noDejaVu)("registering the same font again is not counted against maxFonts", async () => {
     const dir = renamedFont("Canvas IntA")
-    if (!dir) return
-    const own = setup({ assets: dir, maxFonts: 2 })
-    await own.exec("$registerFont[font.ttf;Canvas Test Family]")
-    await own.exec("$registerFont[font.ttf;Canvas Test Family]")
-    expect(() => own.exec("$registerFont[font.ttf;Canvas Test Family]")).toThrow(/At most 2 fonts/)
+    const own = setup({ assets: dir, maxFonts: 1 })
+    for (let i = 0; i < 3; i++) await own.exec("$registerFont[font.ttf;Canvas Test Family]")
+    await expect(Promise.resolve().then(() => own.exec("$registerFont[bold.ttf;Canvas Test Family]"))).rejects.toThrow(
+      /At most 1 fonts/,
+    )
     const other = setup({ assets: dir })
     expect(() => other.exec("$registerFont[font.ttf;Canvas Test Family]")).toThrow(/already exists/)
   })
@@ -895,26 +908,28 @@ describe("security review", () => {
     expect(as("A", () => exec("$canvasExists[k]"))).toBe("false")
   })
 
-  test("a guild cannot take another's font family, nor register a font whose own family exists", async () => {
-    const dir = renamedFont("Canvas IntB")
-    if (!dir) return
-    const { exec } = setup({ assets: dir })
-    await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Guild A Family]"))
-    await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Guild A Family]"))
-    expect(() => withTenant({ guild: "B" }, () => exec("$registerFont[font.ttf;Guild A Family]"))).toThrow(
-      /already exists/,
-    )
-    await expect(
-      Promise.resolve().then(() => withTenant({ guild: "B" }, () => exec("$registerFont[bold.ttf;Guild B Family]"))),
-    ).rejects.toThrow(/own family "Canvas IntB"/)
-    expect(exec("$fontExists[Guild B Family]")).toBe("false")
-    await withTenant({ guild: "A" }, () => exec("$registerFont[bold.ttf;Guild A Family]"))
-    const system = setup({ assets: "/usr/share/fonts/truetype/dejavu" })
-    await expect(
-      Promise.resolve().then(() => system.exec("$registerFont[DejaVuSans.ttf;Fresh Alias Family]")),
-    ).rejects.toThrow(/own family "DejaVu Sans"/)
-    expect(system.exec("$fontExists[Fresh Alias Family]")).toBe("false")
-  })
+  test.skipIf(noDejaVu)(
+    "a guild cannot take another's font family, nor register a font whose own family exists",
+    async () => {
+      const dir = renamedFont("Canvas IntB")
+      const { exec } = setup({ assets: dir })
+      await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Guild A Family]"))
+      await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Guild A Family]"))
+      expect(() => withTenant({ guild: "B" }, () => exec("$registerFont[font.ttf;Guild A Family]"))).toThrow(
+        /already exists/,
+      )
+      await expect(
+        Promise.resolve().then(() => withTenant({ guild: "B" }, () => exec("$registerFont[bold.ttf;Guild B Family]"))),
+      ).rejects.toThrow(/own family "Canvas IntB"/)
+      expect(exec("$fontExists[Guild B Family]")).toBe("false")
+      await withTenant({ guild: "A" }, () => exec("$registerFont[bold.ttf;Guild A Family]"))
+      const system = setup({ assets: DEJAVU })
+      await expect(
+        Promise.resolve().then(() => system.exec("$registerFont[DejaVuSans.ttf;Fresh Alias Family]")),
+      ).rejects.toThrow(/own family "DejaVu Sans"/)
+      expect(system.exec("$fontExists[Fresh Alias Family]")).toBe("false")
+    },
+  )
 
   test("under a sandbox a guild deletes and clears only the cached images it loaded", async () => {
     const { exec, ext } = setup()
@@ -946,34 +961,35 @@ describe("security review", () => {
     expect(images.count).toBe(0)
   })
 
-  test("under a sandbox $fontFamilies and $fontExists show the system's, the bot's and the guild's own fonts", async () => {
-    const dir = renamedFont("Canvas IntC")
-    const botDir = renamedFont("Canvas IntD")
-    if (!dir || !botDir) return
-    const { exec } = setup({ assets: dir })
-    await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Hidden Family A]"))
-    await setup({ assets: botDir }).exec("$registerFont[font.ttf;Bot Family Z]")
-    const as = (guild: string, code: string) => withTenant({ guild }, () => exec(code)) as string
-    const families = (guild?: string) =>
-      JSON.parse((guild ? as(guild, "$fontFamilies") : exec("$fontFamilies")) as string) as string[]
-    for (const family of ["Hidden Family A", "Canvas IntC"]) {
-      expect(as("A", `$fontExists[${family}]`)).toBe("true")
-      expect(as("B", `$fontExists[${family}]`)).toBe("false")
-      expect(families("A")).toContain(family)
-      expect(families("B")).not.toContain(family)
-      expect(families()).toContain(family)
-    }
-    for (const guild of ["A", "B"]) {
-      expect(as(guild, "$fontExists[Bot Family Z]")).toBe("true")
-      expect(families(guild)).toContain("Bot Family Z")
-      expect(families(guild)).toContain("DejaVu Sans")
-    }
-    expect(exec("$fontExists[Hidden Family A]")).toBe("true")
-  })
+  test.skipIf(noDejaVu)(
+    "under a sandbox $fontFamilies and $fontExists show the system's, the bot's and the guild's own fonts",
+    async () => {
+      const dir = renamedFont("Canvas IntC")
+      const botDir = renamedFont("Canvas IntD")
+      const { exec } = setup({ assets: dir })
+      await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Hidden Family A]"))
+      await setup({ assets: botDir }).exec("$registerFont[font.ttf;Bot Family Z]")
+      const as = (guild: string, code: string) => withTenant({ guild }, () => exec(code)) as string
+      const families = (guild?: string) =>
+        JSON.parse((guild ? as(guild, "$fontFamilies") : exec("$fontFamilies")) as string) as string[]
+      for (const family of ["Hidden Family A", "Canvas IntC"]) {
+        expect(as("A", `$fontExists[${family}]`)).toBe("true")
+        expect(as("B", `$fontExists[${family}]`)).toBe("false")
+        expect(families("A")).toContain(family)
+        expect(families("B")).not.toContain(family)
+        expect(families()).toContain(family)
+      }
+      for (const guild of ["A", "B"]) {
+        expect(as(guild, "$fontExists[Bot Family Z]")).toBe("true")
+        expect(families(guild)).toContain("Bot Family Z")
+        expect(families(guild)).toContain("DejaVu Sans")
+      }
+      expect(exec("$fontExists[Hidden Family A]")).toBe("true")
+    },
+  )
 
-  test("under a sandbox a guild cannot draw or measure with another guild's font family", async () => {
+  test.skipIf(noDejaVu)("under a sandbox a guild cannot draw or measure with another guild's font family", async () => {
     const dir = renamedFont("Canvas IntE")
-    if (!dir) return
     const { exec, ext } = setup({ assets: dir })
     await withTenant({ guild: "A" }, () => exec("$registerFont[font.ttf;Hidden Family E]"))
     const as = <T>(guild: string, f: () => T) => withTenant({ guild }, f)
@@ -1217,5 +1233,183 @@ describe("security review", () => {
       `data:image/png;base64,${b64(png(2, 2))}=AAAA`,
     ])
       expect(() => exec(`$lottieInfo[${anim(p)};width]`)).toThrow(/base64 data:image/)
+  })
+})
+
+describe("audit fixes", () => {
+  const b64 = (b: Uint8Array | string) => Buffer.from(b).toString("base64")
+  const rawGif = (w: number, h: number, minSize: number, data: number[]) =>
+    new Uint8Array([
+      ...[0x47, 0x49, 0x46, 0x38, 0x39, 0x61, w & 255, w >> 8, h & 255, h >> 8, 0x81, 0, 0],
+      ...[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+      ...[0x2c, 0, 0, 0, 0, w & 255, w >> 8, h & 255, h >> 8, 0, minSize, data.length, ...data, 0, 0x3b],
+    ])
+  const strictRun = (client: DefeatClient, code: string, net?: object) =>
+    Promise.resolve().then(() =>
+      run(compile(code, client.registry), {
+        data: { client, container: new Container(), message: MSG, args: [] },
+        ...(net ? { net } : {}),
+      }),
+    )
+
+  test("a GIF whose LZW codes point past the table stops decoding instead of looping forever", () => {
+    const g = decodeGif(rawGif(16, 16, 2, [0xb8, 0x0f, 0x00]))
+    expect(g.frames.length).toBe(1)
+  })
+
+  test("LZW codes left in the bit buffer after the last byte are decoded", () => {
+    const g = decodeGif(rawGif(2, 1, 2, [0x8c, 0x00]))
+    expect([...(g.frames[0]?.data ?? [])]).toEqual([255, 0, 0, 255, 0, 255, 0, 255])
+  })
+
+  test("one guild's kept canvases cannot push out another's", () => {
+    const { exec } = setup({ keep: 1 })
+    const as = (guild: string, code: string) => withTenant({ guild }, () => exec(code))
+    as("A", "$createCanvas[a;2;2]$keepCanvas")
+    as("B", "$createCanvas[b1;2;2]$keepCanvas$createCanvas[b2;2;2]$keepCanvas")
+    expect(as("A", "$canvasExists[a]")).toBe("true")
+    expect(as("B", "$canvasExists[b1]-$canvasExists[b2]")).toBe("false-true")
+  })
+
+  test("a kept canvas comes back with its pixels but not the last run's transform or saved states", () => {
+    const { exec } = setup()
+    exec("$createCanvas[k;4;4;red]$translate[2;2]$save$scale[2]$keepCanvas")
+    expect(exec("$useCanvas[k]$getTransform")).toBe("[1,0,0,1,0,0]")
+    expect(exec("$useCanvas[k]$restore$getTransform|$getPixel[0;0]")).toBe("[1,0,0,1,0,0]|#ff0000")
+  })
+
+  test("clearing ignores the current transform", () => {
+    expect(px("$createCanvas[a;4;4;red]$translate[2;2]$clearCanvas", [0, 0])).toBe("#00000000")
+    expect(px("$createCanvas[a;4;4;red]$translate[2;2]$drawRect[-2;-2;2;2;;;clear]", [0, 0], [3, 3])).toBe(
+      "#00000000|#ff0000",
+    )
+    expect(px("$createCanvas[a;4;4;red]$translate[2;2]$drawPath[M-2 -2 h2 v2 h-2 Z;;clear]", [0, 0])).toBe("#00000000")
+  })
+
+  test("text-style symbols without FE0F stay text; the Twemoji URL is pinned", () => {
+    const spans = parseRich("© ® ™ ▶ ▶️ 😀 ☝🏻", isColor, "e/{code}")
+    expect(spans.flatMap((s) => (s.emoji ? [s.emoji] : []))).toEqual(["e/25b6", "e/1f600", "e/261d-1f3fb"])
+    expect(defeatCanvas().engine.options.emoji).toMatch(/twemoji@\d+\.\d+\.\d+\//)
+  })
+
+  test("only the trusted origin may be private, not hosts it redirects to", async () => {
+    const { client } = setup()
+    expect(await strictRun(client, `$imageSize[${base}/hop/trusted;width]`)).toBe("10")
+    await expect(strictRun(client, `$imageSize[${base}/hop/private;width]`)).rejects.toThrow(/private or local/)
+  })
+
+  test("a cached image is not handed to a run whose byte limit it exceeds", async () => {
+    const { client, exec } = setup()
+    await exec(`$loadImage[${base}/red.png]`)
+    await expect(
+      strictRun(client, `$imageSize[${base}/red.png;width]`, { allowPrivate: true, maxBytes: 20 }),
+    ).rejects.toThrow(/larger than 20/)
+  })
+
+  test("a run looks up at most 10 uncached users for avatars", async () => {
+    const { client, exec } = setup()
+    let calls = 0
+    client.fetchUser = async (id: string) => {
+      calls++
+      return { id, avatar: "abc" } as never
+    }
+    const ids = Array.from({ length: 15 }, (_, i) => String(200000000000000000n + BigInt(i)))
+    await exec(ids.map((id) => `$loadImage[${id}]`).join(""))
+    expect(calls).toBe(10)
+  })
+
+  test("SVG with scripts, foreign objects or external references is refused", () => {
+    const { exec } = setup()
+    const svg = (body: string) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4">${body}</svg>`
+    for (const body of [
+      '<image href="file:///etc/passwd" width="4" height="4"/>',
+      '<image xlink:href = \'http://example.com/a.png\' width="4" height="4"/>',
+      '<image href="data:image/svg+xml\\;base64,AAAA"/>',
+      "<foreignObject/>",
+      "<script>1</script>",
+      '<rect width="4" height="4" style="fill:url( http://example.com/#a)"/>',
+      '<style>@import "http://example.com/a.css"\\;</style>',
+    ])
+      expect(() => exec(`$imageSize[${svg(body)}]`)).toThrow(/not supported/)
+    const ok = `<defs><linearGradient id="g"/></defs><rect fill="url(#g)" width="4" height="4"/><image href="data:image/png\\;base64,${b64(png(1, 1))}" width="1" height="1"/>`
+    expect(exec(`$imageSize[${svg(ok)};width]`)).toBe("4")
+  })
+
+  test("encoded canvases are capped by maxFileBytes; attachments carry the extension of what they hold", () => {
+    const { exec } = setup({ maxFileBytes: 10 })
+    for (const code of ["$attachCanvas", "$canvasBase64", "$canvasDataUrl", "$attachGif"])
+      expect(() => exec(`$createCanvas[a;4;4]${code}`)).toThrow(/the limit is 10/)
+    const { exec: ok, files } = setup()
+    ok("$createCanvas[a;4;4]$attachCanvas[x.bmp]$attachCanvas[pic]$attachCanvas[y.JPG]$attachGif[z.png]")
+    expect(files().map((f) => f.name)).toEqual(["x.bmp.png", "pic.png", "y.JPG", "z.png.gif"])
+  })
+
+  test.skipIf(!existsSync("/dev/zero"))("with allowUnsafe a device file is refused, not read", async () => {
+    await expect(Promise.resolve().then(() => setup({}, true).exec("$loadImage[/dev/zero]"))).rejects.toThrow(
+      /not a file/,
+    )
+  })
+
+  test("a link inside the assets folder cannot reach outside it", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "defeatcanvas-out-"))
+    const dir = mkdtempSync(join(tmpdir(), "defeatcanvas-assets-"))
+    dirs.push(dir, outside)
+    writeFileSync(join(outside, "secret.png"), png(2, 2))
+    symlinkSync(outside, join(dir, "link"), "junction")
+    const { exec } = setup({ assets: dir })
+    await expect(Promise.resolve().then(() => exec("$loadImage[link/secret.png]"))).rejects.toThrow(
+      /outside the assets folder/,
+    )
+  })
+
+  test("a vertical gradient on text spans the glyphs' height", () => {
+    const { exec } = setup()
+    const d = JSON.parse(
+      exec(
+        "$createCanvas[a;40;40]$drawText[H;5;35;linear-gradient(#ff0000, #0000ff);bold 30px sans-serif]$getPixels[0;0;40;40]",
+      ) as string,
+    ) as string[]
+    const rows = d.flatMap((c, i) => (c.endsWith("ff") ? [Math.floor(i / 40)] : []))
+    const at = (row: number) => d.slice(row * 40, row * 40 + 40).find((c) => c.endsWith("ff")) as string
+    const [r1, b1, r2, b2] = [at(Math.min(...rows)), at(Math.max(...rows))].flatMap((c) => [
+      Number.parseInt(c.slice(1, 3), 16),
+      Number.parseInt(c.slice(5, 7), 16),
+    ])
+    expect([(r1 as number) > (b1 as number), (b2 as number) > (r2 as number)]).toEqual([true, true])
+  })
+
+  test("a polygon with a million points does not overflow the stack", () => {
+    const pts = "0,0 9,0 9,9 ".repeat(340_000)
+    expect(px(`$createCanvas[a;10;10]$drawPolygon[${pts}0,9;red]`, [5, 5])).toBe("#ff0000")
+  })
+
+  test("profile card stats are drawn as written", async () => {
+    const { exec, ext } = setup()
+    const texts: string[] = []
+    const textBox = ext.engine.textBox.bind(ext.engine)
+    ext.engine.textBox = (...a: Parameters<typeof textBox>) => {
+      texts.push(a[2])
+      return textBox(...a)
+    }
+    await exec("$profileCard[avatar=;username=x;stats=*a*:<red>5**]")
+    const plain = texts.map((t) =>
+      parseRich(t, isColor)
+        .map((s) => s.text)
+        .join(""),
+    )
+    expect(plain).toContain("*a*")
+    expect(plain).toContain("<red>5**")
+  })
+
+  test("Lottie loads from a JSON URL and is parsed once per run", async () => {
+    const { exec } = setup()
+    hits.delete("/anim.json")
+    expect(
+      await exec(
+        `$lottieInfo[${base}/anim.json;width]-$lottieInfo[${base}/anim.json;height]$createCanvas[a;8;8]$drawLottie[${base}/anim.json;0]`,
+      ),
+    ).toBe("8-8")
+    expect(hits.get("/anim.json")).toBe(1)
   })
 })

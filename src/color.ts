@@ -1,7 +1,7 @@
 import { DefeatError } from "@bydefeat/defeatscript"
-import { createCanvas } from "@napi-rs/canvas"
+import { createCanvas, type SKRSContext2D } from "@napi-rs/canvas"
 
-const probe = createCanvas(1, 1).getContext("2d")
+let probe: SKRSContext2D | undefined
 const SENTINEL = "#010203"
 const OTHER = "#040506"
 
@@ -11,10 +11,12 @@ export const parseColor = (input: string): string => {
   const s = input.trim()
   if (/^\d{1,8}$/.test(s) && Number(s) <= 0xffffff) return `#${Number(s).toString(16).padStart(6, "0")}`
   if (/^(0x)?[0-9a-f]{6}$/i.test(s)) return `#${s.slice(-6)}`
+  probe ??= createCanvas(1, 1).getContext("2d")
+  const p = probe
   const parsed = (start: string) => {
-    probe.fillStyle = start
-    probe.fillStyle = s
-    return probe.fillStyle as string
+    p.fillStyle = start
+    p.fillStyle = s
+    return p.fillStyle as string
   }
   const out = parsed(SENTINEL)
   if (out === SENTINEL && parsed(OTHER) === OTHER) throw new DefeatError(`Invalid colour "${input}"`)

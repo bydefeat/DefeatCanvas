@@ -23,7 +23,7 @@
 - One-call cards: `$rankCard`, `$welcomeCard`, `$profileCard`, plus `$progressBar`, `$avatarCircle` and `$textBox`.
 - A current canvas: after `$createCanvas` every drawing call targets it, so you never repeat the canvas name.
 - `$textBox` wraps, aligns, limits lines with an ellipsis, shrinks text to fit, and renders `**bold**`, `*italic*`, `<#hex>colour</>` (a colour name, `#hex` or `rgb(...)`-style function; numbers such as `<100>` stay text), Discord custom emoji and coloured Unicode emoji (images for up to 64 different emoji per text box; any more, and an emoji whose image failed to load in the last minute, are drawn with fonts). `\` escapes markup; user names, levels and ranks in the cards are drawn as written.
-- Images from URLs, data URIs, SVG text, other canvases, GIF frames, local assets or a Discord user ID (draws their avatar). Fetched once, cached (LRU by bytes with TTL), with timeouts, size limits and decompression-bomb checks (the size in the header is checked before decoding, and the decoded size must match it). Images are read as PNG, JPEG, GIF, WebP, AVIF or SVG; a raster image is decoded only when its size can be read from its header (an AVIF's is the largest of its `ispe` boxes and track sizes), so other formats Skia could decode, such as BMP and ICO, are refused. Downloads follow DefeatScript's network policy: private and local addresses (localhost, LAN, cloud metadata) are refused unless the client sets `allowPrivateNetwork`, and every redirect is checked again. URLs under the `cdn` path you configure and the emoji URLs your `emoji` template makes are trusted, so a self-hosted mirror on a private address works. An image cached by a client that allows private addresses is never served to one that does not. The client's `maxBytes` caps downloads too.
+- Images from URLs, data URIs, SVG text, other canvases, GIF frames, local assets or a Discord user ID (draws their avatar). Fetched once, cached (LRU by bytes with TTL), with timeouts, size limits and decompression-bomb checks (the size in the header is checked before decoding, and the decoded size must match it). Images are read as PNG, JPEG, GIF, WebP, AVIF or SVG; a raster image is decoded only when its size can be read from its header (an AVIF's is the largest of its `ispe` boxes and track sizes), so other formats Skia could decode, such as BMP and ICO, are refused. Downloads follow DefeatScript's network policy: private and local addresses (localhost, LAN, cloud metadata) are refused unless the client sets `allowPrivateNetwork`, and every redirect is checked again. URLs under the `cdn` path you configure and the emoji URLs your `emoji` template makes are trusted, so a self-hosted mirror on a private address works; a redirect away from them is checked like any other URL. An image cached by a client that allows private addresses is never served to one that does not. The client's `maxBytes` caps downloads too.
 - CSS colours everywhere (names, hex, `rgb()`, `hsl()`, Discord colour ints) and CSS gradients sized to the shape you draw.
 - PNG, JPEG, WebP, AVIF and animated GIF output, picked from the file name. Attaching is `$attachCanvas[card.webp]`.
 - Synchronous unless an image has to be fetched: a cached rank card renders in about 0.4 ms.
@@ -82,12 +82,13 @@ $attachCanvas[card.png]
 | `fetchTimeout` | `10000` | Milliseconds per download. |
 | `cacheBytes` | 256 MB | Image cache size, shared by images and decoded GIFs: each counts its decoded RGBA bytes or its source size, whichever is larger. |
 | `cacheTTL` | 10 min | How long a cached image is reused. |
-| `keep` | `32` | Canvases kept across runs with `$keepCanvas` (oldest dropped first). |
-| `keepBytes` | 256 MB | Total size (pixels and GIF frames) of kept canvases; the oldest are dropped first. A kept canvas that grows (`$resizeCanvas`, `$addFrame`) must still fit. |
+| `keep` | `32` | Canvases kept across runs with `$keepCanvas` (oldest dropped first). With `sandbox` this is per guild. |
+| `keepBytes` | 256 MB | Total size (pixels and GIF frames) of kept canvases; the oldest are dropped first. With `sandbox` this is per guild. A kept canvas that grows (`$resizeCanvas`, `$addFrame`) must still fit. |
 | `maxRunBytes` | 512 MB | Total size of the canvases and GIF frames one run may hold, with the code it starts (`$async`, timers, collectors) and the kept canvases it uses; creating, resizing or adding a frame past it is an error. |
-| `maxFonts` | `64` | Fonts one engine may register with `$registerFont` (fonts stay loaded for the whole process). |
+| `maxFonts` | `64` | Fonts one engine may register with `$registerFont` (fonts stay loaded for the whole process). Registering the same file under the same family again is not counted. |
+| `maxFileBytes` | 10 MB | Largest encoded image for `$attachCanvas`, `$attachGif`, `$canvasBase64` and `$canvasDataUrl` (Discord's upload limit without boosts). |
 | `assets` | none | Folder that local image/font paths may read from. Without it local paths need `allowUnsafe`. |
-| `emoji` | Twemoji on jsDelivr | URL template with `{code}` for Unicode emoji in `$textBox`; `false` draws them with fonts. |
+| `emoji` | Twemoji 17.0.3 on jsDelivr | URL template with `{code}` for Unicode emoji in `$textBox`; `false` draws them with fonts. |
 | `cdn` | `https://cdn.discordapp.com` | Where avatars and custom emoji come from. |
 
 `ext.engine` is the JavaScript side (`load`, `textBox`, `encode`, the `images` cache, ...). `parseColor`, `formatColor`, `layout`, `parseRich`, `decodeGif` and `probeSize` are exported too.
@@ -98,7 +99,7 @@ $attachCanvas[card.png]
 
 **Styles.** Wherever a style is accepted you can pass a colour, `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(from 45deg, ...)` or `pattern(source, repeat)`. Gradients use CSS syntax and stretch over the shape being drawn, so `linear-gradient(to right, red, blue)` on a rect always goes edge to edge. Unknown colours are an error, not silent black.
 
-**Image sources.** `https://...`, `data:image/...`, `<svg ...>` (without `<use>` elements or entity declarations, which can make an SVG take seconds to draw), a user ID (avatar), `canvas:name`, `frame:N:source` (frame N of a GIF), a name given with `$loadImage[source;name]`, or a path inside `assets`. In DefeatScript source write `;` inside a data URI as `\;` (values from variables need no escaping).
+**Image sources.** `https://...`, `data:image/...`, `<svg ...>` (without `<use>` elements or entity declarations, which can make an SVG take seconds to draw, and without `<script>`, `<foreignObject>` or references to anything but `#ids` and `data:` images), a user ID (avatar), `canvas:name`, `frame:N:source` (frame N of a GIF), a name given with `$loadImage[source;name]`, or a path inside `assets`. In DefeatScript source write `;` inside a data URI as `\;` (values from variables need no escaping).
 
 **Angles** are in degrees. **Opacity** accepts `0.5` or `50` (values from 1 up to 2 mean fully opaque).
 
@@ -162,7 +163,7 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$loadImage[source;name?]` (`$preloadImage`) `$imageSize[source;width\|height?]` `$deleteImage[source]` `$clearImageCache` (`$clearCanvasCache`) | the cache is shared by the whole process. With `sandbox`, `$deleteImage` and `$clearImageCache` drop only what this guild loaded: an image another guild (or the bot) loaded too stays cached for them, and `$deleteImage` returns `false` for an image this guild did not load |
 | `$avatarCircle[source;x;y;size;border?;borderColor?;circle\|rounded\|square?]` | |
 | `$progressBar[x;y;w;h;value;max?;color?;background?;radius?;horizontal\|vertical?]` | `background=none` to skip |
-| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | images must be embedded as base64 `data:image/...` URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references and other data URIs are refused |
+| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | source is a data URI, a URL serving JSON or an asset path, parsed once per run; images must be embedded as base64 `data:image/...` URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references and other data URIs are refused |
 | `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | `$getPixels` returns at most 1,000,000 items (`rgba` is 4 per pixel) |
 | `$dominantColor[source;format?]` | the most common colour of an image, `hex` by default or any `$parseColor` format |
 

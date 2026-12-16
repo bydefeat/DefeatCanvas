@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { readFile, writeFile } from "node:fs/promises"
+import { open, realpath, writeFile } from "node:fs/promises"
 import { isAbsolute, relative, resolve } from "node:path"
 import {
   arg,
@@ -15,7 +15,6 @@ import {
   type Extension,
   type FunctionDef,
   type MaybePromise,
-  type NetPolicy,
   tenantKey,
   then,
   type Value,
@@ -31,15 +30,15 @@ import {
   Path2D,
   type SKRSContext2D,
 } from "@napi-rs/canvas"
-import { COLOR_FORMATS, formatColor, isColor, parseColor } from "@/color"
-import { type DecodedGif, decodeGif } from "@/gif"
-import { fetchBytes, LRU, probeSize } from "@/images"
-import { escapeRich, fontString, type Layout, layout, parseRich } from "@/text"
+import { COLOR_FORMATS, formatColor, isColor, parseColor } from "./color.js"
+import { type DecodedGif, decodeGif } from "./gif.js"
+import { fetchBytes, LRU, probeSize } from "./images.js"
+import { escapeRich, fontString, type Layout, layout, parseRich } from "./text.js"
 
-export { formatColor, isColor, parseColor, toRGBA } from "@/color"
-export { decodeGif } from "@/gif"
-export { LRU, probeSize } from "@/images"
-export { emojiCode, escapeRich, layout, parseRich } from "@/text"
+export { formatColor, isColor, parseColor, toRGBA } from "./color.js"
+export { decodeGif } from "./gif.js"
+export { LRU, probeSize } from "./images.js"
+export { emojiCode, escapeRich, layout, parseRich } from "./text.js"
 
 export const dominantColor = (img: Canvas | Image): string => {
   const size = 64
@@ -78,6 +77,7 @@ export interface CanvasOptions {
   keepBytes?: number
   maxRunBytes?: number
   maxFonts?: number
+  maxFileBytes?: number
   assets?: string
   emoji?: string | false
   cdn?: string
@@ -101,6 +101,8 @@ interface RunState {
   current?: Board
   boxes: Map<string, Box>
   aliases: Map<string, string>
+  lotties: Map<string, LottieAnimation>
+  lookups: number
 }
 
 const MODES = ["fill", "stroke", "clear"] as const
@@ -145,7 +147,11 @@ const MAX_ELLIPSIS = 32
 const MAX_FONT_SIZE = 2048
 const MAX_EMOJI = 64
 const EMOJI_RETRY = 60_000
-const SVG_REFUSED = /<(?:[\w.-]+:)?use[\s/>]|<!ENTITY/i
+const IMAGE = (t: string) => t.startsWith("image/") || t === "application/octet-stream"
+const LOTTIE = (t: string) => IMAGE(t) || t === "application/json" || t === "text/plain"
+const MAX_USER_LOOKUPS = 10
+const SVG_REFUSED =
+  /<(?:[\w.-]+:)?(?:use|script|foreignObject)[\s/>]|<!ENTITY|<!DOCTYPE[^>[]*\b(?:SYSTEM|PUBLIC)\b|@import|(?:\bhref\s*=|url\()(?!\s*["']?\s*(?:#|data:(?!image\/svg)))/i
 const fontOwners = new Map<string, string>()
 
 const familyKey = (family: string) => family.replace(/\s+/g, " ").trim().toLowerCase()
@@ -211,7 +217,7 @@ const RESERVED_FONTS = new Set([
   "math",
   "fangsong",
 ])
-const TWEMOJI = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/{code}.png"
+const TWEMOJI = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@17.0.3/assets/72x72/{code}.png"
 const rad = (deg: number) => (deg * Math.PI) / 180
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })
 
@@ -374,7 +380,7 @@ export class CanvasEngine {
   readonly gifs: LRU<DecodedGif>
   readonly kept = new Map<string, Board>()
   readonly fonts = new Map<string, string>()
-  private registered = 0
+  private readonly registered = new Set<string>()
   private readonly inflight = new Map<string, Promise<unknown>>()
   private readonly runs = new WeakMap<object, RunState>()
   private readonly measurer = createCanvas(1, 1).getContext("2d")
@@ -395,6 +401,7 @@ export class CanvasEngine {
       keepBytes: 256 * 1024 * 1024,
       maxRunBytes: 512 * 1024 * 1024,
       maxFonts: 64,
+      maxFileBytes: 10 * 1024 * 1024,
       emoji: TWEMOJI,
       cdn: "https://cdn.discordapp.com",
       ...options,
@@ -409,7 +416,7 @@ export class CanvasEngine {
     const key: object = ctx.env.net && ctx.env.net !== defaultNet ? ctx.env.net : ctx
     let s = this.runs.get(key)
     if (!s) {
-      s = { boards: new Map(), boxes: new Map(), aliases: new Map() }
+      s = { boards: new Map(), boxes: new Map(), aliases: new Map(), lotties: new Map(), lookups: 0 }
       this.runs.set(key, s)
     }
     return s
@@ -427,6 +434,10 @@ export class CanvasEngine {
       b = this.kept.get(this.keptKey(name))
       if (b) {
         this.budget(ctx, CanvasEngine.bytes(b))
+        const fresh = createCanvas(b.canvas.width, b.canvas.height)
+        fresh.getContext("2d").drawImage(b.canvas, 0, 0)
+        b.canvas = fresh
+        b.ctx = fresh.getContext("2d")
         s.boards.set(name, b)
       }
     }
@@ -462,12 +473,15 @@ export class CanvasEngine {
     this.kept.delete(key)
     this.kept.set(key, b)
     b.keptAs = key
-    let total = 0
-    for (const k of this.kept.values()) total += CanvasEngine.bytes(k)
-    for (const [name, k] of this.kept) {
-      if (this.kept.size <= this.options.keep && total <= this.options.keepBytes) break
+    const scope = (k: string) => k.slice(0, k.indexOf("\u0000") + 1)
+    const mine = [...this.kept].filter(([k]) => scope(k) === scope(key))
+    let count = mine.length
+    let total = mine.reduce((a, [, k]) => a + CanvasEngine.bytes(k), 0)
+    for (const [name, k] of mine) {
+      if (count <= this.options.keep && total <= this.options.keepBytes) break
       this.kept.delete(name)
       k.keptAs = undefined
+      count--
       total -= CanvasEngine.bytes(k)
     }
   }
@@ -541,7 +555,9 @@ export class CanvasEngine {
     if (info.width * info.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${info.width}x${info.height})`)
     if (info.type === "svg" && SVG_REFUSED.test(Buffer.from(bytes).toString("utf8")))
-      throw new DefeatError(`${label}: SVG with <use> elements or entity declarations is not supported`)
+      throw new DefeatError(
+        `${label}: SVG with <use>, <script> or <foreignObject> elements, external references or entity declarations is not supported`,
+      )
     const img = new Image()
     img.src = Buffer.from(bytes)
     if (info.type === "svg") {
@@ -601,6 +617,18 @@ export class CanvasEngine {
     return LottieAnimation.loadFromData(Buffer.from(bytes))
   }
 
+  lottieFrom(ctx: Ctx, src: string): MaybePromise<LottieAnimation> {
+    const s = this.run(ctx)
+    const hit = s.lotties.get(src)
+    if (hit) return hit
+    return then(this.bytes(ctx, src, LOTTIE), (bytes) => {
+      const anim = this.lottie(bytes)
+      if (s.lotties.size >= 16) s.lotties.clear()
+      s.lotties.set(src, anim)
+      return anim
+    })
+  }
+
   owner(): string {
     const tenant = currentTenant()
     return tenant ? `tenant:${tenantKey(tenant)}` : "bot"
@@ -609,10 +637,9 @@ export class CanvasEngine {
   fontAllowed(family: string, owner = this.owner()): void {
     const name = family.trim().toLowerCase()
     if (!name) throw new DefeatError("A font needs a family name")
-    if (this.registered >= this.options.maxFonts)
-      throw new DefeatError(`At most ${this.options.maxFonts} fonts can be registered`)
     const by = this.fonts.get(name)
     if (by === owner) return
+    this.fontRoom()
     if (
       by !== undefined ||
       RESERVED_FONTS.has(name) ||
@@ -622,9 +649,17 @@ export class CanvasEngine {
       throw new DefeatError(`Font family "${family}" already exists, register the font under a new name`)
   }
 
+  fontRoom(): void {
+    if (this.registered.size >= this.options.maxFonts)
+      throw new DefeatError(`At most ${this.options.maxFonts} fonts can be registered`)
+  }
+
   registerFont(bytes: Uint8Array, family: string): void {
     const owner = this.owner()
     this.fontAllowed(family, owner)
+    const id = `${family.trim().toLowerCase()}\u0000${createHash("sha256").update(bytes).digest("hex")}`
+    if (this.registered.has(id)) return
+    this.fontRoom()
     const before = new Map(GlobalFonts.families.map((f) => [f.family.toLowerCase(), f.styles.length]))
     const key = GlobalFonts.register(Buffer.from(bytes), family)
     if (!key) throw new DefeatError(`Could not register font "${family}"`)
@@ -645,7 +680,7 @@ export class CanvasEngine {
       this.fonts.set(name, owner)
       fontOwners.set(familyKey(name), owner)
     }
-    this.registered++
+    this.registered.add(id)
   }
 
   fontVisible(family: string): boolean {
@@ -680,7 +715,12 @@ export class CanvasEngine {
   ): MaybePromise<{ id: string; avatar?: string | null; username?: string; global_name?: string | null } | undefined> {
     const client = discord(ctx)?.client
     if (!client) return undefined
-    return client.cache.users.get(id) ?? settle(() => client.fetchUser(id))
+    const cached = client.cache.users.get(id)
+    if (cached) return cached
+    const s = this.run(ctx)
+    if (s.lookups >= MAX_USER_LOOKUPS) return undefined
+    s.lookups++
+    return this.once(`\u0000user:${id}`, () => settle(() => client.fetchUser(id)))
   }
 
   avatarURL(id: string, u?: { avatar?: string | null }): string {
@@ -708,21 +748,22 @@ export class CanvasEngine {
     }
   }
 
-  netFor(ctx: Ctx, url: string): NetPolicy {
-    return this.trusted(url) ? { ...ctx.env.net, allowPrivate: true } : ctx.env.net
-  }
-
   cacheKey(ctx: Ctx, src: string): string {
-    const key = /^https?:\/\//i.test(src) && ctx.env.net.allowPrivate ? `private:${src}` : src
+    const { allowPrivate, maxBytes } = ctx.env.net
+    let key = /^https?:\/\//i.test(src) && allowPrivate ? `private:${src}` : src
+    if (/^(?:https?:\/\/|\d{15,21}$)/i.test(src) && maxBytes < this.options.maxImageBytes) key = `max${maxBytes}:${key}`
     return key.length > 256 ? `sha256:${createHash("sha256").update(key).digest("hex")}` : key
   }
 
-  bytes(ctx: Ctx, src: string): MaybePromise<Uint8Array> {
+  fetch(ctx: Ctx, url: string, accept?: (type: string) => boolean): Promise<Uint8Array> {
     const limits = {
       timeout: this.options.fetchTimeout,
       maxBytes: Math.min(this.options.maxImageBytes, ctx.env.net.maxBytes),
     }
-    const image = (t: string) => t.startsWith("image/") || t === "application/octet-stream"
+    return fetchBytes(url, limits, accept, ctx.env.net, (u) => this.trusted(u))
+  }
+
+  bytes(ctx: Ctx, src: string, accept: (type: string) => boolean = IMAGE): MaybePromise<Uint8Array> {
     if (/^data:/i.test(src)) {
       const out = dataURI(src)
       if (out.length > this.options.maxImageBytes) throw new DefeatError("Data URI is too large")
@@ -730,33 +771,42 @@ export class CanvasEngine {
     }
     if (/^\s*(<svg|<\?xml)/i.test(src)) return Buffer.from(src)
     if (/^\d{15,21}$/.test(src))
-      return then(this.user(ctx, src), (u) => {
-        const url = this.avatarURL(src, u ?? undefined)
-        return fetchBytes(url, limits, image, this.netFor(ctx, url))
-      })
-    if (/^https?:\/\//i.test(src)) return fetchBytes(src, limits, image, this.netFor(ctx, src))
+      return then(this.user(ctx, src), (u) => this.fetch(ctx, this.avatarURL(src, u ?? undefined), accept))
+    if (/^https?:\/\//i.test(src)) return this.fetch(ctx, src, accept)
     return this.file(ctx, src)
   }
 
   file(ctx: Ctx, path: string): Promise<Uint8Array> {
     const unsafe = discord(ctx)?.client?.compileOptions.allowUnsafe
     const base = this.options.assets
+    const inside = (p: string, root: string) => {
+      const rel = relative(root, p)
+      return !rel.startsWith("..") && !isAbsolute(rel)
+    }
+    const outside = () => new DefeatError(`"${path}" is outside the assets folder`)
     if (!unsafe) {
       if (!base) throw new DefeatError(`Local files need the assets option or allowUnsafe: "${path}"`)
       const full = resolve(base, path)
-      const rel = relative(base, full)
-      if (rel.startsWith("..") || isAbsolute(rel)) throw new DefeatError(`"${path}" is outside the assets folder`)
+      if (!inside(full, base)) throw outside()
       path = full
     } else if (base && !isAbsolute(path)) path = resolve(base, path)
-    return readFile(path).then(
-      (b) => {
-        if (b.length > this.options.maxImageBytes) throw new DefeatError(`"${path}" is too large`)
-        return new Uint8Array(b)
-      },
-      () => {
-        throw new DefeatError(`Cannot read "${path}"`)
-      },
-    )
+    const read = async () => {
+      if (!unsafe && base && !inside(await realpath(path), await realpath(base))) throw outside()
+      const fh = await open(path)
+      try {
+        const stat = await fh.stat()
+        if (!stat.isFile()) throw new DefeatError(`"${path}" is not a file`)
+        if (stat.size > this.options.maxImageBytes) throw new DefeatError(`"${path}" is too large`)
+        const out = new Uint8Array(stat.size)
+        const { bytesRead } = await fh.read(out, 0, out.length, 0)
+        return out.subarray(0, bytesRead)
+      } finally {
+        await fh.close()
+      }
+    }
+    return read().catch((e) => {
+      throw e instanceof DefeatError ? e : new DefeatError(`Cannot read "${path}"`)
+    })
   }
 
   once<T>(key: string, make: () => MaybePromise<T>): MaybePromise<T> {
@@ -870,6 +920,7 @@ export class CanvasEngine {
       path(c)
       if (mode === "clear") {
         c.clip()
+        c.resetTransform()
         c.clearRect(0, 0, b.canvas.width, b.canvas.height)
       } else if (mode === "stroke") {
         if (s) c.strokeStyle = s
@@ -1187,12 +1238,21 @@ export function functions(e: CanvasEngine): FunctionDef[] {
   }
   const hex = (d: Uint8ClampedArray, i: number, alpha?: boolean) =>
     `#${[d[i], d[i + 1], d[i + 2], ...(alpha ? [d[i + 3]] : [])].map((n) => (n as number).toString(16).padStart(2, "0")).join("")}`
+  const encoded = (b: Board, format: Format, quality?: number) => {
+    const data = e.encode(b, format, quality)
+    if (data.length > e.options.maxFileBytes)
+      throw new DefeatError(
+        `Canvas "${b.name}" encodes to ${data.length} bytes as ${format}, the limit is ${e.options.maxFileBytes}`,
+      )
+    return data
+  }
   const output = (b: Board, file: string | undefined, quality?: number, force?: Format) => {
     const format = force ?? formatOf(file)
-    const name = file || `${b.name}.${format === "jpg" ? "jpeg" : format}`
+    const name = file || b.name
     return {
-      name: force && formatOf(name, "png") !== force ? `${name}.${force}` : name,
-      data: e.encode(b, format, quality),
+      name:
+        /\.([^.]+)$/.exec(name)?.[1]?.toLowerCase() === format ? name : `${name}.${format === "jpg" ? "jpeg" : format}`,
+      data: encoded(b, format, quality),
     }
   }
   const attach = (ctx: Ctx, b: Board, file?: string, quality?: number, force?: Format) => {
@@ -1309,7 +1369,12 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         b.ctx.putImageData(img, 0, 0)
       },
     }),
-    ...noop("$clearCanvas", (c, b) => c.clearRect(0, 0, b.canvas.width, b.canvas.height)),
+    ...noop("$clearCanvas", (c, b) => {
+      c.save()
+      c.resetTransform()
+      c.clearRect(0, 0, b.canvas.width, b.canvas.height)
+      c.restore()
+    }),
     defineFunction({
       name: "$attachCanvas",
       args: [arg.string().optional(), arg.string().optional(), arg.number().optional()],
@@ -1320,7 +1385,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         name: "$canvasBase64",
         args: [arg.enum(FORMATS).optional(), arg.string().optional(), arg.number().optional()],
         run: (ctx, format, name, q) =>
-          Buffer.from(e.encode(cur(ctx, name), (format as Format) ?? "png", q)).toString("base64"),
+          Buffer.from(encoded(cur(ctx, name), (format as Format) ?? "png", q)).toString("base64"),
       }),
       "$canvasBuffer",
     ),
@@ -1329,7 +1394,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       args: [arg.enum(FORMATS).optional(), arg.string().optional(), arg.number().optional()],
       run: (ctx, format, name, q) => {
         const f = (format as Format) ?? "png"
-        return `data:image/${f === "jpg" ? "jpeg" : f};base64,${Buffer.from(e.encode(cur(ctx, name), f, q)).toString("base64")}`
+        return `data:image/${f === "jpg" ? "jpeg" : f};base64,${Buffer.from(encoded(cur(ctx, name), f, q)).toString("base64")}`
       },
     }),
     defineFunction({
@@ -1422,12 +1487,9 @@ export function functions(e: CanvasEngine): FunctionDef[] {
           throw new DefeatError(`$drawPolygon expects at least 3 "x,y" points, got "${points}"`)
         const xs = n.filter((_, i) => i % 2 === 0)
         const ys = n.filter((_, i) => i % 2 === 1)
-        const box = {
-          x: Math.min(...xs),
-          y: Math.min(...ys),
-          w: Math.max(...xs) - Math.min(...xs),
-          h: Math.max(...ys) - Math.min(...ys),
-        }
+        const min = (v: number[]) => v.reduce((a, b) => Math.min(a, b))
+        const max = (v: number[]) => v.reduce((a, b) => Math.max(a, b))
+        const box = { x: min(xs), y: min(ys), w: max(xs) - min(xs), h: max(ys) - min(ys) }
         return e.paint(ctx, cur(ctx), style, box, mode, lw, (c) => {
           for (let i = 0; i < xs.length; i++) c.lineTo(xs[i] as number, ys[i] as number)
           c.closePath()
@@ -1445,6 +1507,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
           c.save()
           if (mode === "clear") {
             c.clip(path)
+            c.resetTransform()
             c.clearRect(0, 0, b.canvas.width, b.canvas.height)
           } else if (mode === "stroke") {
             if (s) c.strokeStyle = s
@@ -1747,12 +1810,13 @@ export function functions(e: CanvasEngine): FunctionDef[] {
           e.fontUsable(font)
           c.font = font
         }
-        const w = c.measureText(text).width
+        const m = c.measureText(text)
+        const w = m.width
         const box = {
           x: c.textAlign === "center" ? x - w / 2 : c.textAlign === "right" || c.textAlign === "end" ? x - w : x,
-          y,
+          y: y - m.actualBoundingBoxAscent,
           w,
-          h: 1,
+          h: Math.max(1, m.actualBoundingBoxAscent + m.actualBoundingBoxDescent),
         }
         return then(e.style(ctx, b, style, box), (s) => {
           c.save()
@@ -1838,16 +1902,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       run: (ctx, src, family) => {
         e.fontAllowed(family)
         return then(
-          /^https?:\/\//i.test(src)
-            ? fetchBytes(
-                src,
-                { timeout: e.options.fetchTimeout, maxBytes: Math.min(e.options.maxImageBytes, ctx.env.net.maxBytes) },
-                undefined,
-                e.netFor(ctx, src),
-              )
-            : /^data:/i.test(src)
-              ? e.bytes(ctx, src)
-              : e.file(ctx, src),
+          /^https?:\/\//i.test(src) ? e.fetch(ctx, src) : /^data:/i.test(src) ? e.bytes(ctx, src) : e.file(ctx, src),
           (bytes) => e.registerFont(bytes, family),
         )
       },
@@ -1985,8 +2040,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         ],
         run: (ctx, src, frame, x, y, w, h) => {
           const b = cur(ctx)
-          return then(e.bytes(ctx, src), (bytes) => {
-            const anim = e.lottie(bytes)
+          return then(e.lottieFrom(ctx, src), (anim) => {
             anim.seekFrame(frame)
             anim.render(b.ctx, { x: x ?? 0, y: y ?? 0, width: w ?? anim.width, height: h ?? anim.height })
           })
@@ -2000,7 +2054,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         arg.string(),
         arg.enum(["duration", "fps", "frames", "width", "height", "version", "inPoint", "outPoint"]),
       ],
-      run: (ctx, src, prop) => then(e.bytes(ctx, src), (bytes) => e.lottie(bytes)[prop as "fps"]),
+      run: (ctx, src, prop) => then(e.lottieFrom(ctx, src), (anim) => anim[prop as "fps"]),
     }),
 
     defineFunction({
@@ -2375,7 +2429,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
                     c.roundRect(x, 400, w, 70, 14),
                   ),
                 () =>
-                  e.textBox(ctx, b, label ?? "", x, 406, w, {
+                  e.textBox(ctx, b, escapeRich(label ?? ""), x, 406, w, {
                     ...font,
                     size: "18",
                     align: "center",
@@ -2383,7 +2437,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
                     color: "#b5bac1",
                   }),
                 () =>
-                  e.textBox(ctx, b, `**${value}**`, x, 432, w, {
+                  e.textBox(ctx, b, `**${escapeRich(value ?? "")}**`, x, 432, w, {
                     ...font,
                     size: "28",
                     fit: "true",

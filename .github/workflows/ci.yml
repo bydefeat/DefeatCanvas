@@ -4,36 +4,42 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      defeatscript-ref:
+        type: string
+        default: main
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: DefeatCanvas
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: DefeatCanvas
-      - name: Checkout DefeatScript (SHA-256 repository)
-        run: |
-          git init -q --object-format=sha256 DefeatScript
-          cd DefeatScript
-          git remote add origin https://github.com/bydefeat/DefeatScript
-          git fetch -q --depth=1 origin main
-          git checkout -q --detach FETCH_HEAD
+      - uses: ./DefeatCanvas/.github/actions/checkout-defeatscript
+        with:
+          ref: ${{ inputs.defeatscript-ref || 'main' }}
       - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
       - run: bun install --frozen-lockfile && bun run build
         working-directory: DefeatScript
       - run: bun install --frozen-lockfile
-        working-directory: DefeatCanvas
       - run: bun run lint
-        working-directory: DefeatCanvas
       - run: bun run typecheck
-        working-directory: DefeatCanvas
       - run: bun test
-        working-directory: DefeatCanvas
       - run: bun run build
-        working-directory: DefeatCanvas
       - run: node test/smoke.mjs
-        working-directory: DefeatCanvas
+      - run: deno run -A test/smoke.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: DefeatCanvas/dist

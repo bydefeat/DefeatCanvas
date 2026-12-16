@@ -249,14 +249,34 @@ export interface FetchLimits {
   maxBytes: number
 }
 
+const REDIRECTS = 5
+
+const follow = async (
+  url: string,
+  net: NetPolicy,
+  trusted: (url: string) => boolean,
+  signal: AbortSignal,
+  hop = 0,
+): Promise<Response> => {
+  if (net.allowPrivate || !trusted(url)) return guardedFetch(url, {}, net, signal)
+  const res = await fetch(url, { redirect: "manual", signal })
+  const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null
+  if (!location) return res
+  await res.body?.cancel()
+  if (hop >= REDIRECTS) throw new DefeatError(`Too many redirects fetching ${url}`)
+  return follow(new URL(location, url).href, net, trusted, signal, hop + 1)
+}
+
 export const fetchBytes = async (
   url: string,
   limits: FetchLimits,
   accept?: (type: string) => boolean,
   net: NetPolicy = defaultNet,
+  trusted: (url: string) => boolean = () => false,
 ): Promise<Uint8Array> => {
   if (!/^https?:\/\//i.test(url)) throw new DefeatError(`Only http(s) URLs can be fetched, got "${url}"`)
-  const res = await guardedFetch(url, {}, { ...net, timeout: limits.timeout }).catch((e: Error) => {
+  const policy = { ...net, timeout: limits.timeout }
+  const res = await follow(url, policy, trusted, AbortSignal.timeout(limits.timeout)).catch((e: Error) => {
     if (e instanceof DefeatError) throw e
     throw new DefeatError(
       e.name === "TimeoutError" ? `Fetching ${url} timed out` : `Could not fetch ${url}: ${e.message}`,

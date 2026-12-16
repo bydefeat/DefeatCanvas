@@ -10,8 +10,7 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["bun"],
-    "paths": { "@/*": ["./src/*"] }
+    "types": ["bun"]
   },
   "include": ["src", "test", "bench"]
 }
