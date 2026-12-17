@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { open, realpath, writeFile } from "node:fs/promises"
-import { isAbsolute, relative, resolve } from "node:path"
+import { isAbsolute, relative, resolve, sep } from "node:path"
 import { Worker } from "node:worker_threads"
 import {
   arg,
@@ -151,7 +151,13 @@ const IMAGE = (t: string) => t.startsWith("image/") || t === "application/octet-
 const LOTTIE = (t: string) => IMAGE(t) || t === "application/json" || t === "text/plain"
 const MAX_USER_LOOKUPS = 10
 const SVG_REFUSED =
-  /<(?:[\w.-]+:)?(?:use|script|foreignObject)[\s/>]|<!ENTITY|<!DOCTYPE[^>[]*\b(?:SYSTEM|PUBLIC)\b|@import|(?:\bhref\s*=|url\()(?!\s*["']?\s*(?:#|data:(?!image\/svg)))/i
+  /<(?:[\w.-]+:)?(?:use|script|foreignObject|filter)[\s/>]|<!DOCTYPE|@import|(?:\bhref\s*=|url\()(?!\s*(?:["']\s*)?(?:#|data:(?!\s*image\/svg)))/i
+const SVG_CONTAINER = /^(?:[\w.-]+:)?(?:pattern|mask|clipPath|marker)$/i
+const SVG_TAG = /<(\/?)([^\s/>]+)((?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*)(?:>|$)/g
+const MAX_LOTTIE_SHAPES = 50_000
+const MAX_FILTERS = 8
+const FILTER_FN =
+  /\b(?:blur|brightness|contrast|drop-shadow|grayscale|hue-rotate|invert|opacity|saturate|sepia|url)\s*\(/gi
 const fontOwners = new Map<string, string>()
 
 const familyKey = (family: string) => family.replace(/\s+/g, " ").trim().toLowerCase()
@@ -171,20 +177,96 @@ const cssFamilies = (font: string): string[] => {
   return out
 }
 
+const char = (code: number) => (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ")
+const MARKUP = /^[<>"']$/
+
+const svgClean = (svg: string): string =>
+  svg
+    .replace(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)/g, (m) =>
+      m.startsWith("<![")
+        ? m.slice(9, m.endsWith("]]>") ? -3 : undefined).replace(/[<>]/g, " ")
+        : /(?:-->|\?>)$/.test(m)
+          ? " "
+          : m,
+    )
+    .replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (_, hex, dec, name) => {
+      const c = name ? (name.toLowerCase() === "amp" ? "&" : " ") : char(hex ? Number.parseInt(hex, 16) : Number(dec))
+      return MARKUP.test(c) ? " " : c
+    })
+    .replace(/\\([0-9a-f]{1,6})\s?|\\([\s\S])/gi, (m, hex, c) => {
+      const d = hex ? char(Number.parseInt(hex, 16)) : c
+      return MARKUP.test(d) ? m : d
+    })
+
+const svgNested = (svg: string): boolean => {
+  const tags = [...svg.matchAll(SVG_TAG)]
+  const ids = new Set<string>()
+  for (const [, close, name = "", attrs = ""] of tags) {
+    const id = !close && SVG_CONTAINER.test(name) && /\bid\s*=\s*["']([^"']*)/.exec(attrs)?.[1]?.trim()
+    if (id) ids.add(id)
+  }
+  if (!ids.size) return false
+  const refers = (s: string) =>
+    [...s.matchAll(/(?:url\(\s*(?:["']\s*)?|href\s*=\s*["']\s*)#([^"')\s]+)/gi)].some((m) => ids.has(m[1] as string))
+  if (refers(svg.replace(SVG_TAG, " "))) return true
+  const stack: { inside: boolean; ref: boolean }[] = []
+  for (const [, close, name = "", attrs = ""] of tags) {
+    if (close) {
+      stack.pop()
+      continue
+    }
+    const parent = stack.at(-1)
+    const container = SVG_CONTAINER.test(name)
+    const inside = !!parent?.inside || container
+    const ref = !!parent?.ref || refers(container ? attrs.replace(/\bhref\s*=/gi, " ") : attrs)
+    if (inside && ref) return true
+    if (!attrs.endsWith("/")) stack.push({ inside, ref })
+  }
+  return false
+}
+
 const svgFontText = (svg: string): string | undefined => {
   if (!/<(?:[\w.-]+:)?(?:text|tspan|textpath)[\s/>]/i.test(svg)) return undefined
-  const named: { [k: string]: string } = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }
-  const char = (code: number) => (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ")
   return svg
-    .replace(/<!\[CDATA\[|\]\]>/g, "")
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi, (_, hex, dec, name) =>
-      name ? (named[name.toLowerCase()] ?? " ") : char(hex ? Number.parseInt(hex, 16) : Number(dec)),
-    )
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\\([0-9a-f]{1,6})\s?|\\([\s\S])/gi, (_, hex, c) => (hex ? char(Number.parseInt(hex, 16)) : c))
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, (m) => (m.endsWith("*/") ? " " : m))
     .toLowerCase()
     .replace(/\s+/g, " ")
+}
+
+const lottieShapes = (json: { assets?: unknown; layers?: unknown }): number => {
+  type Node = { [k: string]: unknown } | undefined
+  const list = (v: unknown) => (Array.isArray(v) ? (v as Node[]) : [])
+  const precomps = new Map<unknown, unknown>()
+  for (const a of list(json.assets)) if (Array.isArray(a?.layers)) precomps.set(a.id, a.layers)
+  const counted = new Map<unknown, number>()
+  const copies = (c: Node) =>
+    [c?.k]
+      .flat()
+      .flatMap((f) => (typeof f === "number" ? [f] : [(f as Node)?.s, (f as Node)?.e].flat()))
+      .reduce((n: number, v) => (typeof v === "number" && v > n ? v : n), 1)
+  const shapes = (v: unknown): number => {
+    let n = 0
+    for (const s of list(v)) n = s?.ty === "rp" ? n * copies(s.c as Node) : n + 1 + (s?.ty === "gr" ? shapes(s.it) : 0)
+    return n
+  }
+  const precomp = (id: unknown): number => {
+    if (!precomps.has(id)) return 0
+    const known = counted.get(id)
+    if (known !== undefined) return known
+    counted.set(id, Number.POSITIVE_INFINITY)
+    const n = layers(precomps.get(id))
+    counted.set(id, n)
+    return n
+  }
+  const layers = (v: unknown): number =>
+    list(v).reduce((n, l) => n + 1 + (l?.ty === 0 ? precomp(l.refId) : shapes(l?.shapes)), 0)
+  return layers(json.layers)
+}
+
+const filterOf = (f: string): string => {
+  if ((f.match(FILTER_FN)?.length ?? 0) > MAX_FILTERS)
+    throw new DefeatError(`A filter can chain at most ${MAX_FILTERS} functions`)
+  return f
 }
 
 const svgText = new WeakMap<object, string>()
@@ -626,16 +708,19 @@ export class CanvasEngine {
       throw new DefeatError(`${label}: the size of this ${info.type} image cannot be read from its header`)
     if (info.width * info.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${info.width}x${info.height})`)
-    if (info.type === "svg" && SVG_REFUSED.test(Buffer.from(bytes).toString("utf8")))
+    const svg = info.type === "svg" ? svgClean(Buffer.from(bytes).toString("utf8")) : undefined
+    if (svg !== undefined && SVG_REFUSED.test(svg))
       throw new DefeatError(
-        `${label}: SVG with <use>, <script> or <foreignObject> elements, external references or entity declarations is not supported`,
+        `${label}: SVG with <use>, <script>, <foreignObject> or <filter> elements, external references or a DOCTYPE (entity declarations) is not supported`,
+      )
+    if (svg !== undefined && svgNested(svg))
+      throw new DefeatError(
+        `${label}: SVG whose patterns, masks, clip paths or markers use one another is not supported`,
       )
     const img = new Image()
     img.src = Buffer.from(bytes)
-    if (info.type === "svg") {
-      const text = svgFontText(Buffer.from(bytes).toString("utf8"))
-      if (text) svgText.set(img, text)
-    }
+    const text = svg === undefined ? undefined : svgFontText(svg)
+    if (text) svgText.set(img, text)
     if (!img.width || !img.height) throw new DefeatError(`${label} could not be decoded`)
     if (img.width * img.height > this.options.maxImagePixels)
       throw new DefeatError(`${label} is too large (${img.width}x${img.height})`)
@@ -652,7 +737,7 @@ export class CanvasEngine {
   }
 
   lottie(bytes: Uint8Array): LottieAnimation {
-    let json: { assets?: unknown; fonts?: { list?: unknown } }
+    let json: { assets?: unknown; layers?: unknown; fonts?: { list?: unknown } }
     try {
       json = JSON.parse(Buffer.from(bytes).toString("utf8"))
     } catch {
@@ -675,6 +760,10 @@ export class CanvasEngine {
     for (const f of list(json?.fonts?.list))
       if (typeof f?.fPath === "string" && f.fPath)
         throw new DefeatError("Lottie fonts cannot be loaded from a path, register them with $registerFont")
+    if (!(lottieShapes(json ?? {}) <= MAX_LOTTIE_SHAPES))
+      throw new DefeatError(
+        `Lottie is too complex: its precomps and repeaters draw more than ${MAX_LOTTIE_SHAPES} shapes`,
+      )
     if (currentTenant()) {
       const walk = (v: unknown): void => {
         if (Array.isArray(v)) for (const x of v) walk(x)
@@ -853,7 +942,7 @@ export class CanvasEngine {
     const base = this.options.assets
     const inside = (p: string, root: string) => {
       const rel = relative(root, p)
-      return !rel.startsWith("..") && !isAbsolute(rel)
+      return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
     }
     const outside = () => new DefeatError(`"${path}" is outside the assets folder`)
     if (!unsafe) {
@@ -1289,8 +1378,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         ;(cur(ctx).ctx as unknown as { [k: string]: unknown })[key as string] = map ? map(v) : v
       },
     })
-  const noop = (name: string, f: (c: SKRSContext2D, b: Board) => void, ...aliases: string[]) =>
-    alias(defineFunction({ name, run: (ctx) => f(cur(ctx).ctx, cur(ctx)) }), ...aliases)
+  const noop = (name: string, f: (c: SKRSContext2D, b: Board) => void) =>
+    defineFunction({ name, run: (ctx) => f(cur(ctx).ctx, cur(ctx)) })
   const point = (name: string, f: (c: SKRSContext2D, ...n: number[]) => void, count: number) =>
     defineFunction({
       name,
@@ -1439,7 +1528,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         b.ctx.putImageData(img, 0, 0)
       },
     }),
-    ...noop("$clearCanvas", (c, b) => {
+    noop("$clearCanvas", (c, b) => {
       c.save()
       c.resetTransform()
       c.clearRect(0, 0, b.canvas.width, b.canvas.height)
@@ -1592,8 +1681,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       },
     }),
 
-    ...noop("$beginPath", (c) => c.beginPath()),
-    ...noop("$closePath", (c) => c.closePath()),
+    noop("$beginPath", (c) => c.beginPath()),
+    noop("$closePath", (c) => c.closePath()),
     point("$moveTo", (c, x, y) => c.moveTo(x as number, y as number), 2),
     point("$lineTo", (c, x, y) => c.lineTo(x as number, y as number), 2),
     point("$arcTo", (c, ...n) => c.arcTo(...(n as [number, number, number, number, number])), 5),
@@ -1701,8 +1790,8 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         ),
     }),
 
-    ...noop("$save", (c) => c.save()),
-    ...noop("$restore", (c) => c.restore()),
+    noop("$save", (c) => c.save()),
+    noop("$restore", (c) => c.restore()),
     point("$translate", (c, x, y) => c.translate(x as number, y as number), 2),
     defineFunction({
       name: "$rotate",
@@ -1723,7 +1812,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
     }),
     point("$transform", (c, ...n) => c.transform(...(n as [number, number, number, number, number, number])), 6),
     point("$setTransform", (c, ...n) => c.setTransform(...(n as [number, number, number, number, number, number])), 6),
-    ...noop("$resetTransform", (c) => c.resetTransform()),
+    noop("$resetTransform", (c) => c.resetTransform()),
     defineFunction({
       name: "$getTransform",
       run: (ctx) => {
@@ -1754,7 +1843,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       }),
       "$shadowOptions",
     ),
-    ...noop("$clearShadow", (c) => {
+    noop("$clearShadow", (c) => {
       c.shadowColor = "rgba(0, 0, 0, 0)"
       c.shadowBlur = 0
       c.shadowOffsetX = 0
@@ -1774,7 +1863,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       name: "$filter",
       args: [arg.string()],
       run: (ctx, f) => {
-        cur(ctx).ctx.filter = f.trim() || "none"
+        cur(ctx).ctx.filter = filterOf(f.trim() || "none")
       },
     }),
     defineFunction({
@@ -1782,7 +1871,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       args: [arg.string()],
       run: (ctx, f) => {
         const c = cur(ctx).ctx
-        c.filter = c.filter === "none" ? f : `${c.filter} ${f}`
+        c.filter = filterOf(c.filter === "none" ? f : `${c.filter} ${f}`)
       },
     }),
     defineFunction({
@@ -1794,7 +1883,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         c.filter = left.join(" ") || "none"
       },
     }),
-    ...noop("$clearFilter", (c) => {
+    noop("$clearFilter", (c) => {
       c.filter = "none"
     }),
     defineFunction({ name: "$getFilter", run: (ctx) => cur(ctx).ctx.filter }),
@@ -1809,6 +1898,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       ],
       run: (ctx, f, x, y, w, h) => {
         const b = cur(ctx)
+        filterOf(f)
         const bx = x ?? 0
         const by = y ?? 0
         const bw = w ?? b.canvas.width - bx
@@ -1833,18 +1923,13 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       args: [arg.string()],
       run: (ctx, font) => {
         const c = cur(ctx).ctx
-        const before = c.font
         const next = /^\s*-?[\d.]+\s*$/.test(font)
-          ? `${font}px ${/px\s+(.+)$/.exec(before)?.[1] ?? "sans-serif"}`
+          ? `${font}px ${/px\s+(.+)$/.exec(c.font)?.[1] ?? "sans-serif"}`
           : font
+        if (e.fontOf(next) === undefined)
+          throw new DefeatError(`Invalid font "${font}", expected CSS like "bold 24px Inter"`)
         e.fontUsable(next)
         c.font = next
-        if (c.font === before && font.trim() !== before) {
-          const probe = createCanvas(1, 1).getContext("2d")
-          probe.font = font
-          if (probe.font === "10px sans-serif" && font.replace(/\s+/g, " ").trim() !== "10px sans-serif")
-            throw new DefeatError(`Invalid font "${font}", expected CSS like "bold 24px Inter"`)
-        }
       },
     }),
     setter("$textAlign", "textAlign", ALIGN),
@@ -2189,7 +2274,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         e.grow(ctx, b, bytes)
         b.frames.push({
           data: new Uint8Array(pixels(b, 0, 0, width, height).buffer),
-          delay: delay ?? 100,
+          delay: Math.min(655_350, Math.max(0, delay ?? 100)),
           width,
           height,
         })
@@ -2204,7 +2289,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         b.frames.splice(i ?? b.frames.length - 1, 1)
       },
     }),
-    ...noop("$clearFrames", (_c, b) => {
+    noop("$clearFrames", (_c, b) => {
       b.frames = []
     }),
     defineFunction({ name: "$frameCount", run: (ctx) => cur(ctx).frames.length }),
@@ -2213,7 +2298,7 @@ export function functions(e: CanvasEngine): FunctionDef[] {
         name: "$gifLoops",
         args: [arg.number()],
         run: (ctx, n) => {
-          cur(ctx).loops = Math.max(0, Math.floor(n))
+          cur(ctx).loops = Math.min(65_535, Math.max(0, Math.floor(n)))
         },
       }),
       "$setEncoderLoops",

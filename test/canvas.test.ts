@@ -1434,3 +1434,146 @@ describe("audit fixes", () => {
     expect(hits.get("/anim.json")).toBe(1)
   })
 })
+
+describe("review round 7", () => {
+  const b64 = (b: Uint8Array | string) => Buffer.from(b).toString("base64")
+  const svg = (body: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">${body}</svg>`
+  const timed = (f: () => unknown) => {
+    const start = performance.now()
+    try {
+      f()
+    } catch {}
+    return performance.now() - start
+  }
+
+  test("SVG patterns, masks, clip paths and markers that use one another are refused", () => {
+    const { exec } = setup()
+    const chain = (tag: string, use: (id: string) => string) => {
+      let defs = `<${tag} id="p0"><rect width="8" height="8" fill="white"/></${tag}>`
+      for (let i = 1; i < 30; i++)
+        defs += `<${tag} id="p${i}">${`<rect width="8" height="8" ${use(`p${i - 1}`)}/>`.repeat(2)}</${tag}>`
+      return svg(`<defs>${defs}</defs><rect width="8" height="8" ${use("p29")}/>`)
+    }
+    const nested = [
+      chain("pattern", (id) => `fill="url(#${id})"`),
+      chain("mask", (id) => `mask="url(#${id})"`),
+      chain("clipPath", (id) => `clip-path="url( '#${id}' )"`),
+      svg(
+        '<defs><pattern id="a" width="2" height="2"><rect width="1" height="1"/></pattern><pattern id="b" width="8" height="8" fill="url(#a)"><rect width="8" height="8"/><rect width="8" height="8"/></pattern></defs><rect width="8" height="8" fill="url(#b)"/>',
+      ),
+      svg(
+        '<style>.x{mask:url(#m0)}</style><defs><mask id="m0"><rect width="8" height="8" fill="white"/></mask><mask id="m1"><rect class="x" width="8" height="8"/></mask></defs><rect width="8" height="8" mask="url(#m1)"/>',
+      ),
+      svg(
+        '<defs><mask id="m0"><rect width="8" height="8" fill="white"/></mask><mask id="m1"><rect title="a>b" width="8" height="8" mask="&#117\\;rl(#m0)"/></mask></defs><rect width="8" height="8" mask="url(#m1)"/>',
+      ),
+    ]
+    for (const s of nested) {
+      expect(timed(() => exec(`$createCanvas[a;8;8]$drawImage[${s};0;0]`))).toBeLessThan(500)
+      expect(() => exec(`$imageSize[${s}]`)).toThrow(/use one another/)
+    }
+    const { ext } = setup()
+    for (const trick of [
+      '<style>.x{mask:u\\72l(\\23m0)}</style><defs><mask id="m0"><rect width="8" height="8"/></mask><mask id="m1"><rect class="x" width="8" height="8"/></mask></defs>',
+      '<defs><mask id="m0"><rect width="8" height="8"/></mask></defs><rect title="\\"/><mask id="m1"><rect mask="url(#m0)"/></mask>',
+    ])
+      expect(() => ext.engine.decode(Buffer.from(svg(trick)), "svg")).toThrow(/use one another/)
+    const ok = svg(
+      '<defs><linearGradient id="g"/><mask id="m"><rect width="8" height="8" fill="url(#g)"/></mask><clipPath id="c"><rect width="4" height="4"/></clipPath><pattern id="p1" width="2" height="2"><rect width="1" height="1"/></pattern><pattern id="p2" href="#p1" patternTransform="scale(2)"/></defs><rect width="8" height="8" fill="url(#p2)"/><rect width="8" height="8" fill="red" mask="url(#m)"/><rect width="8" height="8" clip-path="url(#c)"/><rect width="8" height="8" clip-path="url(#c)"/>',
+    )
+    expect(exec(`$imageSize[${ok};width]`)).toBe("8")
+  })
+
+  test("SVG filters are refused", () => {
+    const { exec } = setup()
+    const s = svg(
+      '<filter id="f"><feTurbulence baseFrequency="0.9" numOctaves="255"/></filter><rect width="8" height="8" filter="url(#f)"/>',
+    )
+    expect(() => exec(`$imageSize[${s}]`)).toThrow(/<filter>/)
+  })
+
+  test("an SVG inside an SVG is refused however its type is written", () => {
+    const { exec } = setup()
+    const inner = b64(svg('<rect width="8" height="8" fill="lime"/>'))
+    for (const type of [" image/svg+xml", "image/&#115\\;vg+xml", "Image/Svg+Xml"])
+      expect(() =>
+        exec(`$imageSize[${svg(`<image width="8" height="8" href="data:${type}\\;base64,${inner}"/>`)}]`),
+      ).toThrow(/not supported/)
+  })
+
+  test("SVG checks take linear time on unterminated declarations and comments", () => {
+    const { ext } = setup()
+    const spaces = " ".repeat(200_000)
+    for (const body of [
+      "<!DOCTYPE".repeat(40_000),
+      `<text>${"<!--".repeat(60_000)}`,
+      `<style>${"/*a".repeat(60_000)}</style><text>x</text>`,
+      `<rect fill="url(${spaces}"/>`,
+      `<rect href=${spaces}/>`,
+      `<mask id="${spaces}`,
+      `<mask id="m"><rect mask="url(${spaces}"/></mask>`,
+    ])
+      expect(timed(() => ext.engine.decode(Buffer.from(svg(body)), "svg"))).toBeLessThan(1000)
+  })
+
+  test("Lottie precomps and repeaters that multiply into millions of shapes are refused", () => {
+    const { exec } = setup()
+    const shape = {
+      ty: 4,
+      ip: 0,
+      op: 30,
+      st: 0,
+      ks: {},
+      shapes: [
+        { ty: "rc", p: { a: 0, k: [4, 4] }, s: { a: 0, k: [8, 8] }, r: { a: 0, k: 0 } },
+        { ty: "fl", c: { a: 0, k: [1, 0, 0, 1] }, o: { a: 0, k: 50 } },
+      ],
+    }
+    const pre = (id: string) => ({ ty: 0, refId: id, ip: 0, op: 30, st: 0, w: 8, h: 8, ks: {} })
+    const assets: unknown[] = [{ id: "a0", layers: [shape, shape] }]
+    for (let i = 1; i < 30; i++) assets.push({ id: `a${i}`, layers: [pre(`a${i - 1}`), pre(`a${i - 1}`)] })
+    const anim = (json: object) =>
+      `data:application/json\\;base64,${b64(JSON.stringify({ v: "5.7.0", fr: 30, ip: 0, op: 30, w: 8, h: 8, ...json }))}`
+    const repeat = { ty: "rp", c: { a: 0, k: 1000 }, o: { a: 0, k: 0 }, m: 1, tr: { ty: "tr" } }
+    const repeated = { ...shape, shapes: [...shape.shapes, repeat, repeat, repeat] }
+    for (const json of [{ assets, layers: [pre("a29")] }, { layers: [repeated] }]) {
+      expect(timed(() => exec(`$createCanvas[a;8;8]$drawLottie[${anim(json)};0]`))).toBeLessThan(500)
+      expect(() => exec(`$lottieInfo[${anim(json)};width]`)).toThrow(/too complex/)
+    }
+    expect(exec(`$lottieInfo[${anim({ assets: assets.slice(0, 4), layers: [pre("a3")] })};width]`)).toBe("8")
+  })
+
+  test("filters are capped at 8 functions", () => {
+    const { exec } = setup()
+    const blur = (n: number) => Array(n).fill("blur(1px)").join(" ")
+    expect(exec(`$createCanvas[a;8;8]$filter[${blur(8)}]$getFilter`)).toBe(blur(8))
+    for (const code of [
+      `$filter[${blur(9)}]`,
+      `$filter[${blur(8)}]$addFilter[grayscale(1)]`,
+      `$applyFilter[${blur(9)}]`,
+    ])
+      expect(() => exec(`$createCanvas[a;8;8]${code}`)).toThrow(/at most 8/)
+  })
+
+  test("GIF frame delays and loop counts are clamped to what a GIF can hold", async () => {
+    const { exec, files } = setup()
+    await exec("$createCanvas[g;2;2;red]$addFrame[-5]$addFrame[100000000]$gifLoops[70000]$attachGif")
+    const gif = decodeGif(files()[0]?.data as Uint8Array)
+    expect(gif.frames.map((f) => f.delay)).toEqual([10, 655350])
+    expect(gif.loops).toBe(65535)
+  })
+
+  test("$font with a bare size works when the font already has that size", () => {
+    const { exec } = setup()
+    expect(exec("$createCanvas[a;4;4]$font[24]$font[24]$font[24px sans-serif]$font[24]ok")).toBe("ok")
+    expect(() => exec("$createCanvas[a;4;4]$font[nonsense]")).toThrow(/Invalid font/)
+  })
+
+  test("an asset whose name starts with two dots is inside the assets folder", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "defeatcanvas-"))
+    dirs.push(dir)
+    writeFileSync(join(dir, "..bg.png"), png(2, 2, "#0000ff"))
+    const { exec } = setup({ assets: dir })
+    expect(await exec("$createCanvas[a;2;2]$drawImage[..bg.png;0;0]$getPixel[1;1]")).toBe("#0000ff")
+  })
+})

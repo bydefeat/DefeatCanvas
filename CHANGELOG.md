@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.1
+
+- Fixed: an SVG whose patterns, masks, clip paths or markers use one another (directly, through inherited `fill`, or from `<style>`) is refused; a few hundred bytes of nesting could take hours to draw.
+- Fixed: SVG `<filter>` elements are refused; `feTurbulence` or `feMorphology` could take minutes to draw on a large canvas.
+- Fixed: an SVG inside an SVG (`data: image/svg+xml` with a space, other casing, or written with character references) is refused like `data:image/svg+xml`, so its contents cannot skip the SVG checks. Character references and CSS escapes are decoded before checking.
+- Fixed: checking an SVG takes linear time; a crafted SVG of a few hundred kilobytes (repeated `<!DOCTYPE`, unterminated comments, long runs of spaces after `url(` or `href=`) blocked the event loop for seconds to hours. Any DOCTYPE is now refused.
+- Fixed: a Lottie whose layers, precomps and repeaters add up to more than 50,000 shapes is refused; nested precomps or repeaters in a few kilobytes could take hours to draw.
+- Fixed: a filter (`$filter`, `$addFilter`, `$applyFilter`) chains at most 8 functions; 50 chained blurs took about two minutes per draw on a 4096x4096 canvas.
+- Fixed: `$addFrame` delays are kept between 0 and 655350 ms and `$gifLoops` at most 65535, the most a GIF holds; a negative delay or a larger value used to wrap around (`-1` became 393210 ms).
+- Fixed: `$font[24]` works when the font is already 24px; it said the font was invalid.
+- Fixed: an asset whose name starts with `..` (such as `..bg.png`) is no longer refused as outside the assets folder.
+
 ## 1.3.0
 
 - `$attachCanvas`, `$attachGif`, `$canvasBase64`, `$canvasDataUrl` and `$saveCanvas` encode on a background thread instead of blocking the event loop. GIFs are encoded in a worker thread, or on the main thread if the worker cannot start. `engine.encode` now returns a Promise.

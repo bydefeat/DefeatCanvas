@@ -99,7 +99,7 @@ $attachCanvas[card.png]
 
 **Styles.** Wherever a style is accepted you can pass a colour, `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(from 45deg, ...)` or `pattern(source, repeat)`. Gradients use CSS syntax and stretch over the shape being drawn, so `linear-gradient(to right, red, blue)` on a rect always goes edge to edge. Unknown colours are an error, not silent black.
 
-**Image sources.** `https://...`, `data:image/...`, `<svg ...>` (without `<use>` elements or entity declarations, which can make an SVG take seconds to draw, and without `<script>`, `<foreignObject>` or references to anything but `#ids` and `data:` images), a user ID (avatar), `canvas:name`, `frame:N:source` (frame N of a GIF), a name given with `$loadImage[source;name]`, or a path inside `assets`. In DefeatScript source write `;` inside a data URI as `\;` (values from variables need no escaping).
+**Image sources.** `https://...`, `data:image/...`, `<svg ...>` (without `<use>` or `<filter>` elements, a DOCTYPE, or patterns, masks, clip paths or markers that use one another, which can make an SVG take minutes to draw, and without `<script>`, `<foreignObject>` or references to anything but `#ids` and `data:` images that are not SVG), a user ID (avatar), `canvas:name`, `frame:N:source` (frame N of a GIF), a name given with `$loadImage[source;name]`, or a path inside `assets`. In DefeatScript source write `;` inside a data URI as `\;` (values from variables need no escaping).
 
 **Angles** are in degrees. **Opacity** accepts `0.5` or `50` (values from 1 up to 2 mean fully opaque).
 
@@ -141,7 +141,7 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$translate[x;y]` `$rotate[deg;x?;y?]` (around the centre by default) `$scale[x;y?]` `$transform[a..f]` `$setTransform[a..f]` `$resetTransform` `$getTransform` | |
 | `$blendMode[mode]` (`$compositeOperation`) `$opacity[n]` | all 26 canvas blend modes |
 | `$shadow[color;blur?;x?;y?]` (`$shadowOptions`) `$clearShadow` `$imageSmoothing[bool;quality?]` | |
-| `$filter[css]` `$addFilter[css]` `$removeFilter[name]` `$clearFilter` `$getFilter` | for the next draws: `blur(4px) grayscale(1) brightness(1.2) contrast(2) sepia(1) invert(1) hue-rotate(90deg) saturate(2) drop-shadow(...)` |
+| `$filter[css]` `$addFilter[css]` `$removeFilter[name]` `$clearFilter` `$getFilter` | for the next draws: `blur(4px) grayscale(1) brightness(1.2) contrast(2) sepia(1) invert(1) hue-rotate(90deg) saturate(2) drop-shadow(...)`, at most 8 chained |
 | `$applyFilter[css;x?;y?;w?;h?]` | filters what is already drawn |
 
 ### Text and fonts
@@ -163,7 +163,7 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 | `$loadImage[source;name?]` (`$preloadImage`) `$imageSize[source;width\|height?]` `$deleteImage[source]` `$clearImageCache` (`$clearCanvasCache`) | the cache is shared by the whole process. With `sandbox`, `$deleteImage` and `$clearImageCache` drop only what this guild loaded: an image another guild (or the bot) loaded too stays cached for them, and `$deleteImage` returns `false` for an image this guild did not load |
 | `$avatarCircle[source;x;y;size;border?;borderColor?;circle\|rounded\|square?]` | |
 | `$progressBar[x;y;w;h;value;max?;color?;background?;radius?;horizontal\|vertical?]` | `background=none` to skip |
-| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | source is a data URI, a URL serving JSON or an asset path, parsed once per run; images must be embedded as base64 `data:image/...` URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references and other data URIs are refused |
+| `$drawLottie[source;frame;x?;y?;w?;h?]` (`$lottieRender`) `$lottieInfo[source;property]` | source is a data URI, a URL serving JSON or an asset path, parsed once per run; images must be embedded as base64 `data:image/...` URIs (checked against `maxImageBytes` and `maxImagePixels`); file and URL references and other data URIs are refused, and so is a Lottie whose layers, precomps and repeaters add up to more than 50,000 shapes |
 | `$getPixel[x;y;format?]` `$getPixels[x;y;w;h;hex\|rgba?]` `$setPixels[x;y;w;h;colours]` (`$putPixels`) | `$getPixels` returns at most 1,000,000 items (`rgba` is 4 per pixel) |
 | `$dominantColor[source;format?]` | the most common colour of an image, `hex` by default or any `$parseColor` format |
 
@@ -171,8 +171,8 @@ Arguments with `?` are optional. `mode` is `fill` (default), `stroke` or `clear`
 
 | Function | |
 | --- | --- |
-| `$addFrame[delay?;canvas?]` | snapshot the canvas as a frame (ms); the GIF has the size of the first frame, so after `$resizeCanvas` or `$trimCanvas` call `$clearFrames` before adding frames of the new size |
-| `$deleteFrame[index?]` `$clearFrames` `$frameCount` `$gifLoops[n]` (`$setEncoderLoops`, 0 = forever) | |
+| `$addFrame[delay?;canvas?]` | snapshot the canvas as a frame (ms, 0 to 655350); the GIF has the size of the first frame, so after `$resizeCanvas` or `$trimCanvas` call `$clearFrames` before adding frames of the new size |
+| `$deleteFrame[index?]` `$clearFrames` `$frameCount` `$gifLoops[n]` (`$setEncoderLoops`, 0 = forever, at most 65535) | |
 | `$attachGif[file?;canvas?]` | also `$attachCanvas[x.gif]` |
 | `$gifInfo[source;width\|height\|frames\|loops\|duration?]` `$gifFrameDelay[source;index]` | decoded with a built-in decoder |
 
