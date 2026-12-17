@@ -82,10 +82,12 @@ $attachCanvas[card.png]
 | `fetchTimeout` | `10000` | Milliseconds per download. |
 | `cacheBytes` | 256 MB | Image cache size, shared by images and decoded GIFs: each counts its decoded RGBA bytes or its source size, whichever is larger. |
 | `cacheTTL` | 10 min | How long a cached image is reused. |
-| `keep` | `32` | Canvases kept across runs with `$keepCanvas` (oldest dropped first). With `sandbox` this is per guild. |
-| `keepBytes` | 256 MB | Total size (pixels and GIF frames) of kept canvases; the oldest are dropped first. With `sandbox` this is per guild. A kept canvas that grows (`$resizeCanvas`, `$addFrame`) must still fit. |
+| `keep` | `32` | Canvases kept across runs with `$keepCanvas` (the one used longest ago is dropped first). With `sandbox` this is per guild. |
+| `keepBytes` | 256 MB | Total size (pixels and GIF frames) of kept canvases; the ones used longest ago are dropped first. With `sandbox` this is per guild. A kept canvas that grows (`$resizeCanvas`, `$addFrame`) must still fit. |
+| `keepTotalBytes` | 1 GB | Total size of all kept canvases in the process, across every guild. Keeping one more drops the least recently used kept canvases of any guild until it fits; a canvas larger than this on its own cannot be kept. |
 | `maxRunBytes` | 512 MB | Total size of the canvases and GIF frames one run may hold, with the code it starts (`$async`, timers, collectors) and the kept canvases it uses; creating, resizing or adding a frame past it is an error. |
 | `maxFonts` | `64` | Fonts one engine may register with `$registerFont` (fonts stay loaded for the whole process). Registering the same file under the same family again is not counted. |
+| `maxFontsPerGuild` | `8` | With `sandbox`, fonts one guild may register, counted on top of `maxFonts`, so one guild cannot use up the whole limit. |
 | `maxFileBytes` | 10 MB | Largest encoded image for `$attachCanvas`, `$attachGif`, `$canvasBase64` and `$canvasDataUrl` (Discord's upload limit without boosts). |
 | `assets` | none | Folder that local image/font paths may read from. Without it local paths need `allowUnsafe`. |
 | `emoji` | Twemoji 17.0.3 on jsDelivr | URL template with `{code}` for Unicode emoji in `$textBox`; `false` draws them with fonts. |

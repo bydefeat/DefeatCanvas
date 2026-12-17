@@ -929,6 +929,44 @@ describe("security review", () => {
     expect(as("A", () => exec("$canvasExists[k]"))).toBe("false")
   })
 
+  test("kept canvases of all guilds share keepTotalBytes, the least recently used go first", () => {
+    const { exec } = setup({ keepBytes: 500, keepTotalBytes: 800 })
+    const as = (guild: string, code: string) => withTenant({ guild }, () => exec(code))
+    as("A", "$createCanvas[k;10;10]$keepCanvas")
+    as("B", "$createCanvas[k;10;10]$keepCanvas")
+    as("A", "$useCanvas[k]")
+    as("C", "$createCanvas[k;10;10]$keepCanvas")
+    expect(["A", "B", "C"].map((g) => as(g, "$canvasExists[k]")).join("-")).toBe("true-false-true")
+    exec("$createCanvas[k;10;10]$keepCanvas")
+    expect(["A", "C"].map((g) => as(g, "$canvasExists[k]")).join("-")).toBe("false-true")
+    expect(() => setup({ keepTotalBytes: 300 }).exec("$createCanvas[k;10;10]$keepCanvas")).toThrow(
+      /too large to keep \(limit 300 bytes\)/,
+    )
+  })
+
+  test("under a sandbox each guild has its own font limit on top of maxFonts", () => {
+    const { exec } = setup({ maxFontsPerGuild: 0 })
+    expect(() =>
+      withTenant({ guild: "A" }, () => exec("$registerFont[data:font/ttf\\;base64,AAAA;Guild Cap]")),
+    ).toThrow(/At most 0 fonts can be registered per guild/)
+    expect(() => exec("$registerFont[data:font/ttf\\;base64,AAAA;Guild Cap]")).toThrow(/Could not register/)
+  })
+
+  test.skipIf(noDejaVu)("one guild's fonts do not use up another guild's font limit", async () => {
+    const { exec } = setup({ assets: tmpdir(), maxFontsPerGuild: 1 })
+    const [a, a2, b] = ["Canvas IntF", "Canvas IntG", "Canvas IntH"].map((f) =>
+      renamedFont(f).slice(tmpdir().length + 1),
+    )
+    await withTenant({ guild: "A" }, () => exec(`$registerFont[${a}/font.ttf;Guild Cap A]`))
+    await expect(
+      Promise.resolve().then(() =>
+        withTenant({ guild: "A" }, () => exec(`$registerFont[${a2}/font.ttf;Guild Cap A2]`)),
+      ),
+    ).rejects.toThrow(/per guild/)
+    await withTenant({ guild: "B" }, () => exec(`$registerFont[${b}/font.ttf;Guild Cap B]`))
+    expect(withTenant({ guild: "B" }, () => exec("$fontExists[Guild Cap B]"))).toBe("true")
+  })
+
   test.skipIf(noDejaVu)(
     "a guild cannot take another's font family, nor register a font whose own family exists",
     async () => {

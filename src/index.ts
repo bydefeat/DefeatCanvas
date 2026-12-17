@@ -75,8 +75,10 @@ export interface CanvasOptions {
   cacheTTL?: number
   keep?: number
   keepBytes?: number
+  keepTotalBytes?: number
   maxRunBytes?: number
   maxFonts?: number
+  maxFontsPerGuild?: number
   maxFileBytes?: number
   assets?: string
   emoji?: string | false
@@ -534,7 +536,7 @@ export class CanvasEngine {
   readonly gifs: LRU<DecodedGif>
   readonly kept = new Map<string, Board>()
   readonly fonts = new Map<string, string>()
-  private readonly registered = new Set<string>()
+  private readonly registered = new Map<string, string>()
   private readonly inflight = new Map<string, Promise<unknown>>()
   private readonly runs = new WeakMap<object, RunState>()
   private readonly measurer = createCanvas(1, 1).getContext("2d")
@@ -553,8 +555,10 @@ export class CanvasEngine {
       cacheTTL: 10 * 60_000,
       keep: 32,
       keepBytes: 256 * 1024 * 1024,
+      keepTotalBytes: 1024 * 1024 * 1024,
       maxRunBytes: 512 * 1024 * 1024,
       maxFonts: 64,
+      maxFontsPerGuild: 8,
       maxFileBytes: 10 * 1024 * 1024,
       emoji: TWEMOJI,
       cdn: "https://cdn.discordapp.com",
@@ -585,8 +589,11 @@ export class CanvasEngine {
     const s = this.run(ctx)
     let b = name ? s.boards.get(name) : s.current
     if (!b && name) {
-      b = this.kept.get(this.keptKey(name))
+      const key = this.keptKey(name)
+      b = this.kept.get(key)
       if (b) {
+        this.kept.delete(key)
+        this.kept.set(key, b)
         this.budget(ctx, CanvasEngine.bytes(b))
         const fresh = createCanvas(b.canvas.width, b.canvas.height)
         fresh.getContext("2d").drawImage(b.canvas, 0, 0)
@@ -618,9 +625,13 @@ export class CanvasEngine {
       )
   }
 
+  keepLimit(): number {
+    return Math.min(this.options.keepBytes, this.options.keepTotalBytes)
+  }
+
   keep(b: Board): void {
-    if (CanvasEngine.bytes(b) > this.options.keepBytes)
-      throw new DefeatError(`Canvas "${b.name}" is too large to keep (limit ${this.options.keepBytes} bytes)`)
+    if (CanvasEngine.bytes(b) > this.keepLimit())
+      throw new DefeatError(`Canvas "${b.name}" is too large to keep (limit ${this.keepLimit()} bytes)`)
     const key = b.keptAs ?? this.keptKey(b.name)
     const old = this.kept.get(key)
     if (old && old !== b) old.keptAs = undefined
@@ -628,11 +639,19 @@ export class CanvasEngine {
     this.kept.set(key, b)
     b.keptAs = key
     const scope = (k: string) => k.slice(0, k.indexOf("\u0000") + 1)
-    const mine = [...this.kept].filter(([k]) => scope(k) === scope(key))
-    let count = mine.length
-    let total = mine.reduce((a, [, k]) => a + CanvasEngine.bytes(k), 0)
-    for (const [name, k] of mine) {
-      if (count <= this.options.keep && total <= this.options.keepBytes) break
+    this.evict(
+      [...this.kept].filter(([k]) => scope(k) === scope(key)),
+      this.options.keep,
+      this.options.keepBytes,
+    )
+    this.evict([...this.kept], Number.POSITIVE_INFINITY, this.options.keepTotalBytes)
+  }
+
+  private evict(list: [string, Board][], max: number, bytes: number): void {
+    let count = list.length
+    let total = list.reduce((a, [, k]) => a + CanvasEngine.bytes(k), 0)
+    for (const [name, k] of list) {
+      if (count <= max && total <= bytes) break
       this.kept.delete(name)
       k.keptAs = undefined
       count--
@@ -647,10 +666,8 @@ export class CanvasEngine {
 
   grow(ctx: Ctx, b: Board, extra: number): void {
     this.budget(ctx, extra)
-    if (b.keptAs && CanvasEngine.bytes(b) + extra > this.options.keepBytes)
-      throw new DefeatError(
-        `Kept canvas "${b.name}" would be too large to keep (limit ${this.options.keepBytes} bytes)`,
-      )
+    if (b.keptAs && CanvasEngine.bytes(b) + extra > this.keepLimit())
+      throw new DefeatError(`Kept canvas "${b.name}" would be too large to keep (limit ${this.keepLimit()} bytes)`)
   }
 
   regrow(b: Board): void {
@@ -800,7 +817,7 @@ export class CanvasEngine {
     if (!name) throw new DefeatError("A font needs a family name")
     const by = this.fonts.get(name)
     if (by === owner) return
-    this.fontRoom()
+    this.fontRoom(owner)
     if (
       by !== undefined ||
       RESERVED_FONTS.has(name) ||
@@ -810,9 +827,12 @@ export class CanvasEngine {
       throw new DefeatError(`Font family "${family}" already exists, register the font under a new name`)
   }
 
-  fontRoom(): void {
+  fontRoom(owner: string): void {
     if (this.registered.size >= this.options.maxFonts)
       throw new DefeatError(`At most ${this.options.maxFonts} fonts can be registered`)
+    const max = this.options.maxFontsPerGuild
+    if (owner !== "bot" && [...this.registered.values()].filter((o) => o === owner).length >= max)
+      throw new DefeatError(`At most ${max} fonts can be registered per guild`)
   }
 
   registerFont(bytes: Uint8Array, family: string): void {
@@ -820,7 +840,7 @@ export class CanvasEngine {
     this.fontAllowed(family, owner)
     const id = `${family.trim().toLowerCase()}\u0000${createHash("sha256").update(bytes).digest("hex")}`
     if (this.registered.has(id)) return
-    this.fontRoom()
+    this.fontRoom(owner)
     const before = new Map(GlobalFonts.families.map((f) => [f.family.toLowerCase(), f.styles.length]))
     const key = GlobalFonts.register(Buffer.from(bytes), family)
     if (!key) throw new DefeatError(`Could not register font "${family}"`)
@@ -841,7 +861,7 @@ export class CanvasEngine {
       this.fonts.set(name, owner)
       fontOwners.set(familyKey(name), owner)
     }
-    this.registered.add(id)
+    this.registered.set(id, owner)
   }
 
   fontVisible(family: string): boolean {

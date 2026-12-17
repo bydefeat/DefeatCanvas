@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0
+
+- Fixed: kept canvases of all guilds together are capped by the new `keepTotalBytes` option (default 1 GB). With `sandbox`, `keepBytes` counts per guild, so many guilds could keep many times it. Keeping past the cap drops the least recently used kept canvases of any guild; using a kept canvas with `$useCanvas` counts as using it.
+- Fixed: with `sandbox`, one guild may register at most `maxFontsPerGuild` fonts (default 8), on top of `maxFonts`, so one guild cannot use up the font limit of the whole bot.
+
 ## 1.3.1
 
 - Fixed: an SVG whose patterns, masks, clip paths or markers use one another (directly, through inherited `fill`, or from `<style>`) is refused; a few hundred bytes of nesting could take hours to draw.
