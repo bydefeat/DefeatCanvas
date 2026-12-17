@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.0
+
+- `$attachCanvas`, `$attachGif`, `$canvasBase64`, `$canvasDataUrl` and `$saveCanvas` encode on a background thread instead of blocking the event loop. GIFs are encoded in a worker thread, or on the main thread if the worker cannot start. `engine.encode` now returns a Promise.
+
 ## 1.2.0
 
 - Fixed: a GIF whose LZW codes point past the code table no longer hangs the process (`$gifInfo`, `$gifFrameDelay`, `frame:N:`); decoding stops at the bad code. The last pixels of a frame are no longer lost when its final codes share a byte.

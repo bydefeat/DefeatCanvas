@@ -1,6 +1,6 @@
 {
   "name": "@bydefeat/defeat.canvas",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Official image and canvas extension for DefeatScript: cards, text layout, images, GIFs.",
   "type": "module",
   "license": "LGPL-3.0-or-later",
@@ -26,7 +26,7 @@
     "test": "bun test",
     "typecheck": "tsc",
     "lint": "biome check .",
-    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external @napi-rs/canvas --external @bydefeat/defeatscript && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun build src/index.ts src/gif-encode-worker.ts --outdir dist --target node --format esm --external @napi-rs/canvas --external @bydefeat/defeatscript && tsc -p tsconfig.build.json",
     "bench": "bun bench/bench.ts",
     "smoke": "node test/smoke.mjs"
   },

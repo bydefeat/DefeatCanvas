@@ -11,7 +11,7 @@ assert.equal(
   exec("$createCanvas[a;20;20;#5865f2]$drawCircle[10;10;5;red]$getPixel[10;10]|$getPixel[0;0;int]"),
   "#ff0000|5793266",
 )
-exec(
+await exec(
   "$createCanvas[a;20;20]$textBox[**hi** <#00ff00>there</>;0;0;20;fit=true]$attachCanvas[a.webp]$addFrame$drawRect[0;0;20;20;blue]$addFrame$attachGif",
 )
 assert.deepEqual(

@@ -15,10 +15,10 @@ const draw = compile(
 )
 const encode = compile(`${draw.source}$attachCanvas[rank.png]`, client.registry)
 
-const bench = (name: string, n: number, fn: () => unknown) => {
-  for (let i = 0; i < 20; i++) fn()
+const bench = async (name: string, n: number, fn: () => unknown) => {
+  for (let i = 0; i < 20; i++) await fn()
   const start = performance.now()
-  for (let i = 0; i < n; i++) fn()
+  for (let i = 0; i < n; i++) await fn()
   const ms = performance.now() - start
   console.log(
     `${name.padEnd(28)} ${Math.round((n / ms) * 1000)
@@ -30,7 +30,9 @@ const bench = (name: string, n: number, fn: () => unknown) => {
 console.log(`@bydefeat/defeat.canvas on ${"Bun" in globalThis ? `Bun ${Bun.version}` : `Node ${process.version}`}`)
 const exec = (p: typeof draw) => {
   const out = run(p, { data: { client, container: new Container(), args: [] } })
-  if (out instanceof Promise) throw new Error("rank card render should be synchronous once the avatar is cached")
+  if (p === draw && out instanceof Promise)
+    throw new Error("rank card render should be synchronous once the avatar is cached")
+  return out
 }
-bench("rank card (draw)", 300, () => exec(draw))
-bench("rank card (draw + PNG)", 100, () => exec(encode))
+await bench("rank card (draw)", 300, () => exec(draw))
+await bench("rank card (draw + PNG)", 100, () => exec(encode))

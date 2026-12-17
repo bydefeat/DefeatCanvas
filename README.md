@@ -26,7 +26,7 @@
 - Images from URLs, data URIs, SVG text, other canvases, GIF frames, local assets or a Discord user ID (draws their avatar). Fetched once, cached (LRU by bytes with TTL), with timeouts, size limits and decompression-bomb checks (the size in the header is checked before decoding, and the decoded size must match it). Images are read as PNG, JPEG, GIF, WebP, AVIF or SVG; a raster image is decoded only when its size can be read from its header (an AVIF's is the largest of its `ispe` boxes and track sizes), so other formats Skia could decode, such as BMP and ICO, are refused. Downloads follow DefeatScript's network policy: private and local addresses (localhost, LAN, cloud metadata) are refused unless the client sets `allowPrivateNetwork`, and every redirect is checked again. URLs under the `cdn` path you configure and the emoji URLs your `emoji` template makes are trusted, so a self-hosted mirror on a private address works; a redirect away from them is checked like any other URL. An image cached by a client that allows private addresses is never served to one that does not. The client's `maxBytes` caps downloads too.
 - CSS colours everywhere (names, hex, `rgb()`, `hsl()`, Discord colour ints) and CSS gradients sized to the shape you draw.
 - PNG, JPEG, WebP, AVIF and animated GIF output, picked from the file name. Attaching is `$attachCanvas[card.webp]`.
-- Synchronous unless an image has to be fetched: a cached rank card renders in about 0.4 ms.
+- Drawing is synchronous unless an image has to be fetched: a cached rank card renders in about 0.4 ms. Images, GIFs included, are encoded on a background thread, so attaching a large image does not hold up other commands.
 - Built on [`@napi-rs/canvas`](https://github.com/Brooooooklyn/canvas) (prebuilt Skia, no compile step). Works on Bun, Node 22.13+ and Deno 2.
 
 ## Install
@@ -91,7 +91,7 @@ $attachCanvas[card.png]
 | `emoji` | Twemoji 17.0.3 on jsDelivr | URL template with `{code}` for Unicode emoji in `$textBox`; `false` draws them with fonts. |
 | `cdn` | `https://cdn.discordapp.com` | Where avatars and custom emoji come from. |
 
-`ext.engine` is the JavaScript side (`load`, `textBox`, `encode`, the `images` cache, ...). `parseColor`, `formatColor`, `layout`, `parseRich`, `decodeGif` and `probeSize` are exported too.
+`ext.engine` is the JavaScript side (`load`, `textBox`, `encode`, the `images` cache, ...); `encode` returns a Promise. `parseColor`, `formatColor`, `layout`, `parseRich`, `decodeGif` and `probeSize` are exported too.
 
 ## Concepts
 
@@ -216,7 +216,7 @@ All take optional `key=value` options (`$rankCard` alone draws the author's card
 | Capability | Here | Improvement |
 | --- | --- | --- |
 | Canvas create/delete/size/resize/trim | `$createCanvas` `$deleteCanvas` `$canvasSize` `$resizeCanvas` `$trimCanvas` | current canvas: no name on every call; background on create; resize can scale; canvases can be kept across runs |
-| Attach / buffer / data URL / save | `$attachCanvas` `$canvasBase64` `$canvasDataUrl` `$saveCanvas` | format from the file name, works on the current canvas, AVIF included, synchronous encoding, file writes gated by `allowUnsafe` |
+| Attach / buffer / data URL / save | `$attachCanvas` `$canvasBase64` `$canvasDataUrl` `$saveCanvas` | format from the file name, works on the current canvas, AVIF included, encoding off the main thread, file writes gated by `allowUnsafe` |
 | drawRect / drawText / drawImage / drawImageArea / putPixels | same names | gradients sized to the shape, `cover`/`contain` fit, `circle` radius, strokes with their own width, no leaking style state |
 | Paths, lines, curves | same names, plus `$drawPath` (SVG), `$drawPolygon`, `$drawLine`, `$drawCircle`, `$drawEllipse` | angles in degrees, SVG path strings |
 | Gradients (`new*Gradient`, `addColorStop`) | CSS `linear/radial/conic-gradient(...)` anywhere a style goes | one string instead of four calls and a named gradient |

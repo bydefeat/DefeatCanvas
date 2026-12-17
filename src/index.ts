@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { open, realpath, writeFile } from "node:fs/promises"
 import { isAbsolute, relative, resolve } from "node:path"
+import { Worker } from "node:worker_threads"
 import {
   arg,
   type Ctx,
@@ -23,7 +24,6 @@ import {
   type Canvas,
   createCanvas,
   DOMMatrix,
-  GifEncoder,
   GlobalFonts,
   Image,
   LottieAnimation,
@@ -31,7 +31,7 @@ import {
   type SKRSContext2D,
 } from "@napi-rs/canvas"
 import { COLOR_FORMATS, formatColor, isColor, parseColor } from "./color.js"
-import { type DecodedGif, decodeGif } from "./gif.js"
+import { type DecodedGif, decodeGif, encodeGif, type GifJob } from "./gif.js"
 import { fetchBytes, LRU, probeSize } from "./images.js"
 import { escapeRich, fontString, type Layout, layout, parseRich } from "./text.js"
 
@@ -231,6 +231,78 @@ const seq = (steps: (() => unknown)[], i = 0): MaybePromise<void> => {
     const r = (steps[i] as () => unknown)()
     if (r instanceof Promise) return r.then(() => seq(steps, i + 1))
   }
+}
+
+type GifTask = { job: GifJob; resolve: (data: Uint8Array) => void; reject: (e: Error) => void }
+type GifReply = { id: number; data?: Uint8Array; error?: string }
+type GifWorker = { post: (m: unknown) => void; busy: () => void; idle: () => void }
+const gifTasks = new Map<number, GifTask>()
+let gifWorker: GifWorker | null | undefined
+let gifId = 0
+
+const gifFallback = (w: GifWorker) => {
+  if (gifWorker !== w) return
+  gifWorker = null
+  for (const t of gifTasks.values())
+    try {
+      t.resolve(encodeGif(t.job))
+    } catch (e) {
+      t.reject(e as Error)
+    }
+  gifTasks.clear()
+}
+
+const gifReply = (m: GifReply) => {
+  const t = gifTasks.get(m.id)
+  gifTasks.delete(m.id)
+  if (!gifTasks.size) gifWorker?.idle()
+  if (m.data) t?.resolve(Buffer.from(m.data.buffer, m.data.byteOffset, m.data.byteLength))
+  else t?.reject(new DefeatError(m.error ?? "GIF encoding failed"))
+}
+
+const startGifWorker = (): GifWorker | null => {
+  try {
+    const url = new URL("./gif-encode-worker.js", import.meta.url)
+    if ("Deno" in globalThis) {
+      const w = new globalThis.Worker(url, { type: "module" })
+      const handle: GifWorker = {
+        post: (m) => w.postMessage(m),
+        busy: () => {},
+        idle: () => {
+          w.terminate()
+          if (gifWorker === handle) gifWorker = undefined
+        },
+      }
+      w.onmessage = (e) => gifReply(e.data)
+      w.onerror = (e) => {
+        e.preventDefault()
+        w.terminate()
+        gifFallback(handle)
+      }
+      return handle
+    }
+    const w = new Worker(url)
+    w.unref()
+    const handle: GifWorker = { post: (m) => w.postMessage(m), busy: () => w.ref(), idle: () => w.unref() }
+    w.on("message", gifReply)
+    w.on("error", () => gifFallback(handle))
+    w.on("exit", () => gifFallback(handle))
+    return handle
+  } catch {
+    return null
+  }
+}
+
+const encodeGifOffThread = (job: GifJob): Promise<Uint8Array> => {
+  if (gifWorker === undefined) gifWorker = startGifWorker()
+  const w = gifWorker
+  if (!w) return Promise.resolve().then(() => encodeGif(job))
+  return new Promise((resolve, reject) => {
+    const id = ++gifId
+    gifTasks.set(id, { job, resolve, reject })
+    w.busy()
+    w.post({ id, job })
+  })
 }
 
 const settle = <T>(f: () => MaybePromise<T>): MaybePromise<T | undefined> => {
@@ -1147,23 +1219,21 @@ export class CanvasEngine {
     })
   }
 
-  encode(b: Board, format: Format, quality?: number): Uint8Array {
+  async encode(b: Board, format: Format, quality?: number): Promise<Uint8Array> {
     const q = quality === undefined ? undefined : Math.min(100, Math.max(0, quality))
     const { canvas } = b
     if (format === "gif") {
       const first = b.frames[0]
       const width = first?.width ?? canvas.width
       const height = first?.height ?? canvas.height
-      const enc = new GifEncoder(width, height, { repeat: b.loops, quality: 10 })
       const frames = b.frames.length
-        ? b.frames
+        ? b.frames.map((f) => ({ data: f.data, delay: f.delay }))
         : [{ data: new Uint8Array(b.ctx.getImageData(0, 0, width, height).data.buffer), delay: 100 }]
-      for (const f of frames) enc.addFrame(f.data, width, height, { delay: f.delay })
-      return enc.finish()
+      return encodeGifOffThread({ width, height, repeat: b.loops, frames })
     }
-    if (format === "png") return canvas.encodeSync("png")
-    if (format === "avif") return canvas.encodeSync("avif", q === undefined ? undefined : { quality: q })
-    return canvas.encodeSync(format === "jpg" ? "jpeg" : format, q ?? 92)
+    if (format === "png") return canvas.encode("png")
+    if (format === "avif") return canvas.encode("avif", q === undefined ? undefined : { quality: q })
+    return canvas.encode(format === "jpg" ? "jpeg" : format, q ?? 92)
   }
 }
 
@@ -1238,27 +1308,27 @@ export function functions(e: CanvasEngine): FunctionDef[] {
   }
   const hex = (d: Uint8ClampedArray, i: number, alpha?: boolean) =>
     `#${[d[i], d[i + 1], d[i + 2], ...(alpha ? [d[i + 3]] : [])].map((n) => (n as number).toString(16).padStart(2, "0")).join("")}`
-  const encoded = (b: Board, format: Format, quality?: number) => {
-    const data = e.encode(b, format, quality)
+  const encoded = async (b: Board, format: Format, quality?: number) => {
+    const data = await e.encode(b, format, quality)
     if (data.length > e.options.maxFileBytes)
       throw new DefeatError(
         `Canvas "${b.name}" encodes to ${data.length} bytes as ${format}, the limit is ${e.options.maxFileBytes}`,
       )
     return data
   }
-  const output = (b: Board, file: string | undefined, quality?: number, force?: Format) => {
+  const output = async (b: Board, file: string | undefined, quality?: number, force?: Format) => {
     const format = force ?? formatOf(file)
     const name = file || b.name
     return {
       name:
         /\.([^.]+)$/.exec(name)?.[1]?.toLowerCase() === format ? name : `${name}.${format === "jpg" ? "jpeg" : format}`,
-      data: encoded(b, format, quality),
+      data: await encoded(b, format, quality),
     }
   }
-  const attach = (ctx: Ctx, b: Board, file?: string, quality?: number, force?: Format) => {
+  const attach = async (ctx: Ctx, b: Board, file?: string, quality?: number, force?: Format) => {
     const container = discord(ctx)?.container
     if (!container) throw new DefeatError("Attaching needs a message container")
-    container.files.push(output(b, file, quality, force))
+    container.files.push(await output(b, file, quality, force))
   }
   const cardUser = (ctx: Ctx, fn: string, o: { [k: string]: string }) => {
     let id = o.user
@@ -1384,24 +1454,24 @@ export function functions(e: CanvasEngine): FunctionDef[] {
       defineFunction({
         name: "$canvasBase64",
         args: [arg.enum(FORMATS).optional(), arg.string().optional(), arg.number().optional()],
-        run: (ctx, format, name, q) =>
-          Buffer.from(encoded(cur(ctx, name), (format as Format) ?? "png", q)).toString("base64"),
+        run: async (ctx, format, name, q) =>
+          Buffer.from(await encoded(cur(ctx, name), (format as Format) ?? "png", q)).toString("base64"),
       }),
       "$canvasBuffer",
     ),
     defineFunction({
       name: "$canvasDataUrl",
       args: [arg.enum(FORMATS).optional(), arg.string().optional(), arg.number().optional()],
-      run: (ctx, format, name, q) => {
+      run: async (ctx, format, name, q) => {
         const f = (format as Format) ?? "png"
-        return `data:image/${f === "jpg" ? "jpeg" : f};base64,${Buffer.from(encoded(cur(ctx, name), f, q)).toString("base64")}`
+        return `data:image/${f === "jpg" ? "jpeg" : f};base64,${Buffer.from(await encoded(cur(ctx, name), f, q)).toString("base64")}`
       },
     }),
     defineFunction({
       name: "$saveCanvas",
       tier: "unsafe",
       args: [arg.string(), arg.string().optional(), arg.number().optional()],
-      run: (ctx, path, name, q) => writeFile(path, e.encode(cur(ctx, name), formatOf(path), q)),
+      run: async (ctx, path, name, q) => writeFile(path, await e.encode(cur(ctx, name), formatOf(path), q)),
     }),
 
     defineFunction({

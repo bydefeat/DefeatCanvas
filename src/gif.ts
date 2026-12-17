@@ -1,3 +1,5 @@
+import { GifEncoder } from "@napi-rs/canvas"
+
 export interface GifFrame {
   data: Uint8ClampedArray
   delay: number
@@ -169,4 +171,17 @@ export const decodeGif = (buf: Uint8Array, maxFrames = Number.POSITIVE_INFINITY)
     disposal = 0
   }
   return { width, height, loops, frames }
+}
+
+export interface GifJob {
+  width: number
+  height: number
+  repeat: number
+  frames: { data: Uint8Array; delay: number }[]
+}
+
+export const encodeGif = ({ width, height, repeat, frames }: GifJob): Uint8Array => {
+  const enc = new GifEncoder(width, height, { repeat, quality: 10 })
+  for (const f of frames) enc.addFrame(f.data, width, height, { delay: f.delay })
+  return enc.finish()
 }

@@ -484,11 +484,11 @@ describe("images", () => {
 })
 
 describe("output", () => {
-  test("attaches to the message container in the format of the file name", () => {
+  test("attaches to the message container in the format of the file name", async () => {
     const { exec, files } = setup()
-    exec("$createCanvas[card;10;10;red]$attachCanvas")
+    await exec("$createCanvas[card;10;10;red]$attachCanvas")
     expect(files()[0]?.name).toBe("card.png")
-    exec("$createCanvas[card;10;10;red]$attachCanvas[x.webp]$attachCanvas[y.jpg;;50]$attachCanvas[z.avif]")
+    await exec("$createCanvas[card;10;10;red]$attachCanvas[x.webp]$attachCanvas[y.jpg;;50]$attachCanvas[z.avif]")
     const [webp, jpg, avif] = files().map((f) => f.data as Uint8Array)
     expect(probeSize(webp as Uint8Array)?.type).toBe("webp")
     expect(probeSize(jpg as Uint8Array)?.type).toBe("jpeg")
@@ -496,11 +496,11 @@ describe("output", () => {
     expect(files().map((f) => f.name)).toEqual(["x.webp", "y.jpg", "z.avif"])
   })
 
-  test("base64 and data URLs", () => {
+  test("base64 and data URLs", async () => {
     const { exec } = setup()
-    const b64 = exec("$createCanvas[a;3;2]$canvasBase64") as string
+    const b64 = (await exec("$createCanvas[a;3;2]$canvasBase64")) as string
     expect(probeSize(Buffer.from(b64, "base64"))).toEqual({ type: "png", width: 3, height: 2 })
-    expect(exec("$createCanvas[a;3;2]$canvasDataUrl[jpeg]")).toStartWith("data:image/jpeg;base64,/9j/")
+    expect(await exec("$createCanvas[a;3;2]$canvasDataUrl[jpeg]")).toStartWith("data:image/jpeg;base64,/9j/")
   })
 
   test("saves files only with allowUnsafe", async () => {
@@ -513,9 +513,9 @@ describe("output", () => {
 })
 
 describe("gif", () => {
-  test("animated GIF round-trips through our own decoder", () => {
+  test("animated GIF round-trips through our own decoder", async () => {
     const { exec, files } = setup()
-    exec(
+    await exec(
       "$createCanvas[g;8;8;#ff0000]$addFrame[50]$drawRect[0;0;8;8;#0000ff]$addFrame[120]$drawRect[0;0;4;8;#00ff00]$addFrame$gifLoops[3]$frameCount$attachGif[anim]",
     )
     const file = files()[0]
@@ -532,6 +532,27 @@ describe("gif", () => {
     expect(at(1, 3, 3)).toEqual([0, 0, 255, 255])
     expect(at(2, 1, 1)).toEqual([0, 255, 0, 255])
     expect(at(2, 6, 1)).toEqual([0, 0, 255, 255])
+  })
+
+  test("encoding lets other work run and a GIF matches GifEncoder byte for byte", async () => {
+    const { exec, files } = setup()
+    for (const code of ["$attachCanvas[a.png]", "$addFrame[40]$drawRect[0;0;100;300;blue]$addFrame$attachGif[a]"]) {
+      let ran = false
+      setImmediate(() => {
+        ran = true
+      })
+      await exec(`$createCanvas[g;400;300;red]${code}`)
+      expect(ran).toBe(true)
+    }
+    const c = createCanvas(400, 300).getContext("2d")
+    const enc = new GifEncoder(400, 300, { repeat: 0, quality: 10 })
+    c.fillStyle = "red"
+    c.fillRect(0, 0, 400, 300)
+    enc.addFrame(new Uint8Array(c.getImageData(0, 0, 400, 300).data.buffer), 400, 300, { delay: 40 })
+    c.fillStyle = "blue"
+    c.fillRect(0, 0, 100, 300)
+    enc.addFrame(new Uint8Array(c.getImageData(0, 0, 400, 300).data.buffer), 400, 300, { delay: 100 })
+    expect(Buffer.from(files()[0]?.data as Uint8Array).equals(enc.finish())).toBe(true)
   })
 
   test("decodes a larger noisy GIF exactly where the palette allows", () => {
@@ -784,12 +805,12 @@ describe("limits and markup", () => {
     ])
   })
 
-  test("GIF frames keep their size after $resizeCanvas and $trimCanvas", () => {
+  test("GIF frames keep their size after $resizeCanvas and $trimCanvas", async () => {
     const { exec, files } = setup()
-    exec("$createCanvas[g;4;4;red]$addFrame$addFrame$resizeCanvas[2;2]$attachGif")
+    await exec("$createCanvas[g;4;4;red]$addFrame$addFrame$resizeCanvas[2;2]$attachGif")
     const g = decodeGif(files()[0]?.data as Uint8Array)
     expect([g.width, g.height, g.frames.length]).toEqual([4, 4, 2])
-    exec("$createCanvas[g;4;4]$drawRect[1;1;1;1;red]$addFrame$trimCanvas$attachGif")
+    await exec("$createCanvas[g;4;4]$drawRect[1;1;1;1;red]$addFrame$trimCanvas$attachGif")
     expect(decodeGif(files()[0]?.data as Uint8Array).width).toBe(4)
     expect(() => exec("$createCanvas[g;4;4]$addFrame$resizeCanvas[2;2]$addFrame")).toThrow(/same size/)
     expect(exec("$createCanvas[g;4;4]$addFrame$resizeCanvas[2;2]$clearFrames$addFrame$frameCount")).toBe("1")
@@ -1336,12 +1357,12 @@ describe("audit fixes", () => {
     expect(exec(`$imageSize[${svg(ok)};width]`)).toBe("4")
   })
 
-  test("encoded canvases are capped by maxFileBytes; attachments carry the extension of what they hold", () => {
+  test("encoded canvases are capped by maxFileBytes; attachments carry the extension of what they hold", async () => {
     const { exec } = setup({ maxFileBytes: 10 })
     for (const code of ["$attachCanvas", "$canvasBase64", "$canvasDataUrl", "$attachGif"])
-      expect(() => exec(`$createCanvas[a;4;4]${code}`)).toThrow(/the limit is 10/)
+      await expect(Promise.resolve().then(() => exec(`$createCanvas[a;4;4]${code}`))).rejects.toThrow(/the limit is 10/)
     const { exec: ok, files } = setup()
-    ok("$createCanvas[a;4;4]$attachCanvas[x.bmp]$attachCanvas[pic]$attachCanvas[y.JPG]$attachGif[z.png]")
+    await ok("$createCanvas[a;4;4]$attachCanvas[x.bmp]$attachCanvas[pic]$attachCanvas[y.JPG]$attachGif[z.png]")
     expect(files().map((f) => f.name)).toEqual(["x.bmp.png", "pic.png", "y.JPG", "z.png.gif"])
   })
 
